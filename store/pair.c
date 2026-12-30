@@ -50,7 +50,7 @@ static bool certificate(Listener *l, struct in_addr ip) {
     san.node.type = MBEDTLS_X509_SAN_IP_ADDRESS;
     san.node.san.unstructured_name.p = (unsigned char *)&ip;
     san.node.san.unstructured_name.len = sizeof(ip);
-    const char *name = "CN=Audiobookshelf Sync";
+    const char *name = "CN=Audiobook Sync";
     int size = -1;
     if (!mbedtls_x509write_crt_set_serial_raw(&writer, serial, sizeof(serial)) &&
         !mbedtls_x509write_crt_set_validity(&writer, from, until) &&
@@ -253,7 +253,8 @@ static bool serve_request(Listener *l, const char *page, int *attempts, char *bu
     if (used != (size_t)(body - buffer) + (size_t)length || y2_ms() >= l->expires ||
         atomic_load(&l->pair->stop))
         return false;
-    if (!accept_form(&l->pair->input, body, l->pair->pin)) {
+    if (!accept_form(&l->pair->input, body, l->pair->pin) ||
+        (l->pair->key_only && !l->pair->input.key)) {
         (*attempts)--;
         reply(l, "403 Forbidden", "Check your pairing code and details. Go back to retry.");
         return false;
@@ -303,6 +304,15 @@ void *serve_phone(void *data) {
     if (server >= 0) {
         Listener *l = calloc(1, sizeof(*l));
         char *page = y2_asset("setup.txt", NULL);
+        if (page && pair->key_only) {
+            char *password = strstr(page, "<details name=\"auth\" open>");
+            char *key = strstr(page, "<details name=\"auth\" >");
+            if (password && key && key > password) {
+                const char *end = strchr(key, '>');
+                char *begin = strchr(password, '>');
+                memmove(begin + 1, end + 1, strlen(end + 1) + 1);
+            }
+        }
         pair->error = "Unable to start HTTPS setup.";
         if (l) {
             l->pair = pair;

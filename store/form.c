@@ -59,8 +59,7 @@ bool accept_form(Credentials *input, char *body, const char *pin) {
     if (input->key ? (!key || user || password)
                    : (strcmp(method, "password") || key || !password || !user))
         return false;
-    return decode(input->address, sizeof(input->address), address) &&
-           !strncmp(input->address, "https://", 8) && input->address[8] &&
+    return decode(input->address, sizeof(input->address), address) && *input->address &&
            (input->key || decode(input->user, sizeof(input->user), user)) &&
            decode(input->secret, sizeof(input->secret), input->key ? key : password);
 }
@@ -92,7 +91,7 @@ static void show_pair(App *a, const Pair *pair) {
 }
 
 bool phone_setup(App *a, Credentials *input) {
-    Pair pair = {0};
+    Pair pair = {.key_only = !service(a)->login};
     pthread_t thread;
     if (pthread_create(&thread, NULL, serve_phone, &pair))
         return false;

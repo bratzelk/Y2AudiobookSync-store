@@ -2,6 +2,7 @@
 #include "shelf.h"
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CAPACITY 64
@@ -98,20 +99,15 @@ bool enqueue(const char *id, const char *title) {
 }
 
 static const char *process(const char *id) {
-    char route[160];
-    snprintf(route, sizeof(route), "/api/items/%s?expanded=1", id);
-    transfer.route = route;
     transfer.error = NULL;
     transfer.blocked = false;
-    fetch(&transfer);
-    if (!transfer.error) {
-        if (strcmp(y2_json_text(transfer.reply, "id"), id))
-            transfer.error = "Unexpected book";
-        else if (!atomic_load(&transfer.cancel))
-            download(&transfer);
-    }
-    y2_json_free(transfer.reply);
-    transfer.reply = NULL;
+    transfer.book = (Book){0};
+    memcpy(transfer.book.id, id, strlen(id) + 1);
+    load_book(&transfer);
+    if (!transfer.error && !atomic_load(&transfer.cancel))
+        download(&transfer);
+    free(transfer.parts);
+    transfer.parts = NULL;
     if (atomic_load(&transfer.cancel))
         return "Stopped";
     if (transfer.error)
@@ -188,6 +184,15 @@ static void change_job(Entry entry) {
 }
 
 static void draw_progress(y2_program *p, int y, uint32_t ink, BookProgress b) {
+    if (b.unknown) {
+        char status[80], amount[32];
+        snprintf(status, sizeof(status), "Part %d of %d", b.part, b.parts);
+        clipped(82, y + 38, 378, status, ink, Y2_SMALL, p);
+        y2_size_text(b.current, amount, sizeof(amount));
+        snprintf(status, sizeof(status), "%s this part", amount);
+        clipped(20, y + 91, 298, status, ink, Y2_SMALL, p);
+        return;
+    }
     if (!b.total) {
         y2_text_sized(p, 82, y + 38, "Checking book and storage…", ink, Y2_SMALL);
         return;

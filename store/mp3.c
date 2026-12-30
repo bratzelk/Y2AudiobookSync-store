@@ -53,7 +53,7 @@ static void text_frame(unsigned char **at, const char *name, const char *value) 
     *at += 11 + len;
 }
 
-static int write_tag(y2_music *out, const App *a, const y2_json *file, const Picture *art, size_t old) {
+static int write_tag(y2_music *out, const App *a, const Part *file, const Picture *art, size_t old) {
     size_t length = old + (size_t)tag_space(art->size);
     unsigned char *tag = calloc(1, length);
     if (!tag)
@@ -61,13 +61,9 @@ static int write_tag(y2_music *out, const App *a, const y2_json *file, const Pic
     memcpy(tag, "ID3\x04", 4);
     synchsafe(tag + 6, length - 10);
     unsigned char *at = tag + 10;
-    const char *title = y2_json_text(a->reply, "media.metadata.title");
-    const char *author = y2_json_text(a->reply, "media.metadata.authorName");
-    if (!*author)
-        author = y2_json_text(y2_json_first(y2_json_at(a->reply, "media.metadata.authors")), "name");
-    const char *chapter = y2_json_text(file, "metaTags.tagTitle");
+    const char *title = a->book.title, *author = a->book.author, *chapter = file->title;
     char track[32], label[64];
-    int64_t index = y2_json_number(file, "index");
+    int64_t index = file->index;
     snprintf(track, sizeof(track), "%" PRId64, index);
     snprintf(label, sizeof(label), "Part %s", track);
     text_frame(&at, "TALB", title);
@@ -102,7 +98,7 @@ static bool audio_start(const unsigned char *p, size_t size) {
 
 // Use bounded HTTP ranges since y2_request buffers its answer. Never append a
 // full-body response to an earlier range or commit a short transfer.
-int tagged_download(App *a, const char *url, const char *auth, const char *path, const y2_json *file,
+int tagged_download(App *a, const char *url, const char *auth, const char *path, const Part *file,
                     const Picture *art) {
     int64_t size = a->progress.size;
     int64_t extra = tag_space(art->size);

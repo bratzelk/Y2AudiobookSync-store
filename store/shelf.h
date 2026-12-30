@@ -5,20 +5,46 @@
 #include <stdatomic.h>
 
 typedef struct {
-    char url[320], token[4096], refresh[4096], storage[12];
+    char url[320], token[4096], refresh[4096], storage[12], service[24];
 } Account;
 
 typedef struct {
     int part, parts;
+    bool unknown;
     int64_t total, existing, saved, current, size, started, updated;
 } BookProgress;
 void publish_progress(BookProgress value);
 
 typedef struct {
+    char id[101], title[192], author[192];
+} Book;
+typedef struct {
+    char id[101], name[192];
+} Library;
+typedef struct {
+    char id[101], title[192], ext[8];
+    int64_t index, size;
+} Part;
+typedef struct {
+    Library items[128];
+    int count;
+} Libraries;
+typedef struct {
+    Book items[50];
+    int count;
+    bool more;
+} Books;
+typedef struct {
     y2_program *p;
     Account account;
-    const char *route, *login, *error;
-    y2_json *reply;
+    const char *error, *library, *query;
+    int page;
+    Libraries *libraries;
+    Books *books;
+    Book book;
+    Part *parts;
+    int length;
+    const struct Credentials *credentials;
     y2_storage places[2];
     int count, saved, skipped, failed;
     BookProgress progress;
@@ -29,14 +55,14 @@ typedef struct {
 void restore(App *a);
 void persist(App *a);
 void authenticate(App *a);
-void fetch(App *a);
+
 void locations(App *a);
 void download(App *a);
 void check_book(App *a);
 bool valid_id(const char *id);
 int enter_secret(y2_program *p, const char *title, char *out, size_t capacity);
 
-typedef struct {
+typedef struct Credentials {
     char address[312], user[128], secret[4096];
     bool key;
 } Credentials;
@@ -65,7 +91,7 @@ Picture fetch_picture(App *a, const char *id);
 void save_picture(App *a, const Picture *art, const char *folder);
 int64_t tag_space(size_t picture);
 bool tagged_size(int64_t extra);
-int tagged_download(App *a, const char *url, const char *auth, const char *path, const y2_json *file,
+int tagged_download(App *a, const char *url, const char *auth, const char *path, const Part *file,
                     const Picture *art);
 bool art_start(y2_program *p);
 void art_stop(void);
@@ -75,5 +101,23 @@ int art_version(void);
 void clipped(int x, int y, int width, const char *text, uint32_t color, y2_size size, y2_program *p);
 int book_rows(App *a, const char *title, const y2_item *rows, const char *const *ids, int count,
               int last, int at);
-bool details(App *a, const y2_json *item);
+bool details(App *a);
 int queue_version(void);
+
+typedef struct {
+    const char *id, *name;
+    bool (*login)(App *, const Credentials *);
+    bool (*refresh)(App *);
+    void (*logout)(App *, const Account *);
+    void (*libraries)(App *);
+    void (*books)(App *);
+    void (*parts)(App *);
+    bool (*part_url)(const App *, const Part *, char *, size_t);
+    bool (*cover_url)(const App *, const char *, char *, size_t);
+} Service;
+extern const Service audiobookshelf, bookorbit;
+const Service *service(const App *a);
+void list_libraries(App *a);
+void list_books(App *a);
+void load_book(App *a);
+bool server_address(char *out, size_t capacity, const char *input);

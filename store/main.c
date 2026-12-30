@@ -56,7 +56,7 @@ static bool run(App *a, void (*task)(App *), const char *label) {
     }
     pthread_join(thread, NULL);
     if (a->error)
-        message(a, "Audiobookshelf Sync", a->error);
+        message(a, "Audiobook Sync", a->error);
     return !a->end && !a->error;
 }
 
@@ -92,29 +92,20 @@ static void choose(App *a) {
     run(a, persist, "Saving choice");
 }
 
-// Encode the printable keyboard input for JSON, including quotes and backslashes.
-static char *quote(char *out, const char *text) {
-    *out++ = '"';
-    for (; *text; text++) {
-        if (*text == '"' || *text == '\\')
-            *out++ = '\\';
-        *out++ = *text;
-    }
-    *out++ = '"';
-    *out = 0;
-    return out;
-}
-
 static bool credentials(App *a, Credentials *c) {
     const y2_item methods[] = {
         {"Username and password", NULL}, {"API key", NULL}, {"Connect with phone", "QR"}};
-    int method = answer(a, y2_menu(a->p, "Sign in", methods, 3, 0));
+    if (!service(a))
+        return false;
+    int first = service(a)->login ? 0 : 1;
+    int method = answer(a, y2_menu(a->p, service(a)->name, methods + first, 3 - first, 0));
     if (method < 0)
         return false;
+    method += first;
     if (method == 2)
         return phone_setup(a, c);
     c->key = method == 1;
-    if (answer(a, y2_enter_text(a->p, "Server (HTTPS)", c->address, sizeof(c->address))) < 0)
+    if (answer(a, y2_enter_text(a->p, "Server address", c->address, sizeof(c->address))) < 0)
         return false;
     if (!c->key &&
         (answer(a, y2_enter_text(a->p, "Username", c->user, sizeof(c->user))) < 0 || !*c->user))
@@ -126,79 +117,57 @@ static bool credentials(App *a, Credentials *c) {
 
 static void connect_server(App *a) {
     Credentials c = {0};
-    char body[2 * (sizeof(c.user) + sizeof(c.secret)) + 64] = {0};
+    const Service *choices[] = {&audiobookshelf, &bookorbit};
+    const y2_item services[] = {{choices[0]->name, "Password or API key"},
+                                {choices[1]->name, "API key"}};
+    int at = answer(a, y2_menu(a->p, "Choose service", services, 2, 0));
+    if (at < 0)
+        return;
+    snprintf(a->account.service, sizeof(a->account.service), "%s", choices[at]->id);
     if (!credentials(a, &c))
         goto clear;
-    size_t n = strlen(c.address);
-    while (n && c.address[n - 1] == '/')
-        c.address[--n] = 0;
-    if (!n || (strstr(c.address, "://") && strncmp(c.address, "https://", 8))) {
-        message(a, "Server", "Enter the HTTPS host and optional path.");
+    if (!server_address(a->account.url, sizeof(a->account.url), c.address)) {
+        message(a, "Server", "Use HTTPS or a private IPv4 address for HTTP.");
         goto clear;
     }
-    snprintf(a->account.url, sizeof(a->account.url), "%s%s",
-             !strncmp(c.address, "https://", 8) ? "" : "https://", c.address);
-    if (c.key)
-        memcpy(a->account.token, c.secret, sizeof(c.secret));
-    else {
-        static const char start[] = "{\"username\":", separator[] = ",\"password\":";
-        memcpy(body, start, sizeof(start));
-        char *end = quote(body + sizeof(start) - 1, c.user);
-        memcpy(end, separator, sizeof(separator));
-        *quote(end + sizeof(separator) - 1, c.secret) = '}';
-        a->login = body;
+    if (!strncmp(a->account.url, "http://", 7)) {
+        char warning[128], host[24];
+        snprintf(host, sizeof(host), "%.23s", a->account.url + 7);
+        host[strcspn(host, "/")] = 0;
+        snprintf(warning, sizeof(warning), "%s\nLogin sent unencrypted. Use only on trusted Wi-Fi.",
+                 host);
+        if (answer(a, y2_confirm(a->p, "Insecure HTTP", warning, "Use HTTP")) != 1)
+            goto clear;
     }
-    if (!run(a, authenticate, "Checking account")) {
-        explicit_bzero(a->account.token, sizeof(a->account.token));
-        explicit_bzero(a->account.refresh, sizeof(a->account.refresh));
-        explicit_bzero(a->account.url, sizeof(a->account.url));
+    a->credentials = &c;
+    bool ok = run(a, authenticate, "Checking account");
+    a->credentials = NULL;
+    if (ok) {
+        explicit_bzero(&c, sizeof(c));
+        return;
     }
-    a->login = NULL;
 clear:
+    explicit_bzero(a->account.token, sizeof(a->account.token));
+    explicit_bzero(a->account.refresh, sizeof(a->account.refresh));
+    explicit_bzero(a->account.url, sizeof(a->account.url));
+    explicit_bzero(a->account.service, sizeof(a->account.service));
     explicit_bzero(&c, sizeof(c));
-    explicit_bzero(body, sizeof(body));
 }
 
-static y2_json *get(App *a, const char *route) {
-    a->route = route;
-    a->reply = NULL;
-    bool ok = run(a, fetch, "Loading library");
-    y2_json *reply = a->reply;
-    a->reply = NULL;
-    if (!ok) {
-        y2_json_free(reply);
-        return NULL;
-    }
-    return reply;
-}
-
-static void book(App *a, const char *id) {
-    if (!valid_id(id)) {
-        message(a, "Book", "Invalid book ID.");
-        return;
-    }
-    char route[160];
-    snprintf(route, sizeof(route), "/api/items/%s?expanded=1", id);
-    y2_json *item = get(a, route);
-    if (!item)
-        return;
-    if (strcmp(y2_json_text(item, "id"), id)) {
-        message(a, "Book", "The server returned another book.");
-        y2_json_free(item);
-        return;
-    }
+static void book(App *a, const Book *selected) {
+    a->book = *selected;
+    if (!run(a, load_book, "Loading book"))
+        goto done;
     if (!*a->account.storage)
         choose(a);
     a->downloaded = false;
-    if (*a->account.storage && !a->end && !pending() && state_for(id) == ABSENT) {
-        a->reply = item;
+    if (*a->account.storage && !a->end && !pending() && state_for(selected->id) == ABSENT)
         run(a, check_book, "Checking downloads");
-        a->reply = NULL;
-    }
-    if (*a->account.storage && !a->end && details(a, item) &&
-        !enqueue(id, y2_json_text(item, "media.metadata.title")))
+    if (*a->account.storage && !a->end && details(a) && !enqueue(selected->id, a->book.title))
         message(a, "Queue", "Already queued or queue full.");
-    y2_json_free(item);
+done:
+    free(a->parts);
+    a->parts = NULL;
 }
 
 static void books(App *a, const char *library, const char *title) {
@@ -209,36 +178,30 @@ static void books(App *a, const char *library, const char *title) {
     int page = 0;
     char query[128] = "";
     while (!a->end) {
-        char route[640];
-        if (*query) {
-            char *coded = y2_url_text(query);
-            if (!coded)
-                return;
-            snprintf(route, sizeof(route), "/api/libraries/%s/search?q=%s", library, coded);
-            free(coded);
-        } else
-            snprintf(route, sizeof(route),
-                     "/api/libraries/%s/items?limit=50&page=%d&sort=media.metadata.title", library,
-                     page);
-        y2_json *reply = get(a, route);
-        if (!reply)
+        a->page = page;
+        a->library = library;
+        a->query = query;
+        bool ok = run(a, list_books, "Loading books");
+        Books *list = a->books;
+        a->books = NULL;
+        if (!ok) {
+            free(list);
             return;
+        }
         y2_item rows[53] = {{*query ? "Clear search" : "Search", NULL}};
         const char *ids[51];
         int count = 1;
-        const y2_json *list = y2_json_at(reply, *query ? "book" : "results");
-        for (const y2_json *r = y2_json_first(list); r && count <= 50; r = y2_json_next(r)) {
-            const y2_json *b = *query ? y2_json_at(r, "libraryItem") : r;
-            ids[count] = y2_json_text(b, "id");
-            rows[count++] = (y2_item){y2_json_text(b, "media.metadata.title"),
-                                      y2_json_text(b, "media.metadata.authorName")};
+        for (int i = 0; i < list->count; i++) {
+            Book *b = &list->items[i];
+            ids[count] = b->id;
+            rows[count++] = (y2_item){b->title, b->author};
         }
         int last = count, next = -1;
-        if (!*query && last > 1 && (page + 1LL) * 50 < y2_json_number(reply, "total")) {
+        if (last > 1 && list->more && page < INT32_MAX) {
             next = count;
             rows[count++].label = "Next page";
         }
-        if (!*query && page > 0)
+        if (page > 0)
             rows[count++].label = "Previous page";
         if (last == 1)
             message(a, "Books", "No books found.");
@@ -259,37 +222,35 @@ static void books(App *a, const char *library, const char *title) {
                 page += at == next ? 1 : -1;
                 break;
             }
-            book(a, ids[at]);
+            book(a, &list->items[at - 1]);
         }
-        y2_json_free(reply);
+        free(list);
         if (at < 0)
             return;
     }
 }
 
 static void browse(App *a) {
-    y2_json *reply = get(a, "/api/libraries");
-    if (!reply)
+    bool ok = run(a, list_libraries, "Loading libraries");
+    Libraries *list = a->libraries;
+    a->libraries = NULL;
+    if (!ok) {
+        free(list);
         return;
-    y2_item rows[128];
-    const char *ids[128];
-    int count = 0, at = 0;
-    for (const y2_json *l = y2_json_first(y2_json_at(reply, "libraries")); l && count < 128;
-         l = y2_json_next(l)) {
-        if (strcmp(y2_json_text(l, "mediaType"), "book"))
-            continue;
-        ids[count] = y2_json_text(l, "id");
-        rows[count++] = (y2_item){y2_json_text(l, "name"), NULL};
     }
+    y2_item rows[128];
+    int count = list->count, at = 0;
+    for (int i = 0; i < count; i++)
+        rows[i] = (y2_item){list->items[i].name, NULL};
     if (!count)
         message(a, "Libraries", "No book libraries available.");
     while (count && !a->end) {
         at = answer(a, y2_menu(a->p, "Book libraries", rows, count, at));
         if (at < 0)
             break;
-        books(a, ids[at], rows[at].label);
+        books(a, list->items[at].id, rows[at].label);
     }
-    y2_json_free(reply);
+    free(list);
 }
 
 int main(void) {
@@ -306,18 +267,18 @@ int main(void) {
         y2_close(a.p);
         return 1;
     }
-    run(&a, restore, "Opening Audiobookshelf");
+    run(&a, restore, "Opening Audiobook Sync");
     for (int at = 0; !a.end;) {
         bool known = *a.account.token != 0;
         const char *target = !*a.account.storage                ? "Choose"
                              : !strcmp(a.account.storage, "sd") ? "SD card"
                                                                 : "Internal";
-        y2_item rows[] = {{known ? "Browse libraries" : "Sign in", NULL},
+        y2_item rows[] = {{known ? "Browse libraries" : "Sign in", known ? service(&a)->name : NULL},
                           {"Save books to", target},
                           {"Offline listening", NULL},
                           {"Download queue", pending() ? "Active" : NULL},
                           {"Forget account", NULL}};
-        at = answer(&a, y2_menu(a.p, "Audiobookshelf Sync", rows, known ? 5 : 3, at));
+        at = answer(&a, y2_menu(a.p, "Audiobook Sync", rows, known ? 5 : 3, at));
         if (at == Y2_WENT_BACK && pending()) {
             queue_page(&a);
             at = 0;

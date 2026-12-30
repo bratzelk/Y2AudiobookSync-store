@@ -23,8 +23,8 @@ static bool stop;
 
 static char *image_data(App *a, const char *id, size_t *size) {
     char url[512], header[4140], *data = NULL;
-    // Ask Audiobookshelf to resize and convert before sending to the PNG/JPEG-only SDK.
-    snprintf(url, sizeof(url), "%s/api/items/%.100s/cover?format=jpeg&width=384", a->account.url, id);
+    if (!service(a) || !service(a)->cover_url(a, id, url, sizeof(url)))
+        return NULL;
     snprintf(header, sizeof(header), "Authorization: Bearer %s", a->account.token);
     const char *headers[] = {header, "Accept: image/jpeg, image/png", NULL};
     int status = y2_request(a->p, url, &(y2_ask){.headers = headers}, &data, size);
@@ -61,7 +61,7 @@ void save_picture(App *a, const Picture *art, const char *folder) {
     const char *data = art->data;
     size_t size = art->size;
     if (data && !atomic_load(&a->cancel)) {
-        char path[224];
+        char path[320];
         snprintf(path, sizeof(path), "%s/cover.%s", folder, data[1] == 'P' ? "png" : "jpg");
         y2_music *file = y2_music_add(a->p, path, (int64_t)size);
         if (file) {

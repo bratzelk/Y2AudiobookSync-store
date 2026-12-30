@@ -18,7 +18,7 @@ static bool progress(void *data, int64_t have, int64_t total) {
     App *a = data;
     (void)total; // The server may stream without Content-Length.
     BookProgress *b = &a->progress;
-    if (have > b->current && have <= b->size) {
+    if (have > b->current && (!b->size || have <= b->size)) {
         b->current = have;
         b->updated = y2_ms();
         publish_progress(*b);
@@ -27,11 +27,11 @@ static bool progress(void *data, int64_t have, int64_t total) {
 }
 
 static const char *extension(const char *filename) {
-    const char *dot = strrchr(filename, '.');
+
     const char *types[] = {"mp3", "m4b",  "m4a", "aac",  "flac", "ogg", "oga", "opus",
                            "wav", "aiff", "aif", "aifc", "ape",  "wv",  NULL};
-    for (int i = 0; dot && types[i]; i++)
-        if (!strcasecmp(dot + 1, types[i]))
+    for (int i = 0; types[i]; i++)
+        if (!strcasecmp(filename, types[i]))
             return types[i];
     return NULL;
 }
@@ -49,17 +49,65 @@ static uint64_t folder_key(const char *url, const char *id) {
 static bool exists(const y2_music_file *files, int count, const char *path, int64_t size) {
     for (int i = 0; i < count; i++)
         if (!strcmp(files[i].path, path) &&
-            (files[i].size == size ||
+            ((!size && files[i].size > 0) || files[i].size == size ||
              (files[i].size > size && !strcmp(path + strlen(path) - 4, ".mp3") &&
               tagged_size(files[i].size - size))))
             return true;
     return false;
 }
 
-static bool load_part(App *a, const char *id, const char *ino, const char *path, const y2_json *file,
-                      const Picture *art) {
+static bool book_folder(App *a, const y2_music_file *files, int count, bool check_only, char *folder,
+                        size_t capacity) {
+    char *title = y2_music_name(a->book.title);
+    char *author = y2_music_name(*a->book.author ? a->book.author : "Unknown Author");
+    if (!title || !author) {
+        free(title);
+        free(author);
+        a->error = "Out of memory.";
+        return false;
+    }
+    snprintf(folder, capacity, "%s/Audiobooks/%s/%s", a->account.storage, author, title);
+    free(title);
+    free(author);
+    // Keep the first book's folder readable. Remember its owner privately across sign-outs.
+    char identity[460];
+    snprintf(identity, sizeof(identity), "%s/%s", a->account.service, a->account.url);
+    uint64_t key = folder_key(identity, a->book.id);
+    for (int pass = 0; pass < 2; pass++) {
+        size_t n = strlen(folder);
+        bool occupied = false;
+        for (int i = 0; i < count; i++) {
+            if (!strncasecmp(files[i].path, folder, n) && files[i].path[n] == '/') {
+                occupied = true;
+                break;
+            }
+        }
+        char marker[40];
+        snprintf(marker, sizeof(marker), "folder-%016" PRIx64, folder_key(folder, "owner"));
+        size_t length = 0;
+        char *owner = y2_load(a->p, marker, &length);
+        bool same = owner && length == sizeof(key) && !memcmp(owner, &key, sizeof(key));
+        free(owner);
+        if (same || !occupied) {
+            if (!check_only && !same && y2_save(a->p, marker, &key, sizeof(key))) {
+                a->error = "Cannot save book folder choice.";
+                return false;
+            }
+            return true;
+        }
+        if (!pass && capacity - n >= 20)
+            snprintf(folder + n, capacity - n, " (%016" PRIx64 ")", key);
+    }
+    a->error = "Book folder already in use.";
+    return false;
+}
+
+static bool load_part(App *a, const char *path, const Part *file, const Picture *art) {
     char url[640], bearer[4140];
-    snprintf(url, sizeof(url), "%s/api/items/%s/file/%s/download", a->account.url, id, ino);
+    if (!service(a) || !service(a)->part_url(a, file, url, sizeof(url))) {
+        a->error = "Address too long.";
+        return false;
+    }
     snprintf(bearer, sizeof(bearer), "Authorization: Bearer %s", a->account.token);
     const char *headers[] = {bearer, NULL};
     publish_progress(a->progress);
@@ -104,7 +152,7 @@ static void transfer_book(App *a, bool check_only) {
     BookProgress *b = &a->progress;
     *b = (BookProgress){0};
     a->saved = a->failed = a->skipped = 0;
-    const char *id = y2_json_text(a->reply, "id");
+    const char *id = a->book.id;
     const char *storage = a->account.storage;
     a->blocked = true;
     locations(a);
@@ -131,13 +179,11 @@ static void transfer_book(App *a, bool check_only) {
         return;
     }
     a->blocked = false;
-    char *title = y2_music_name(y2_json_text(a->reply, "media.metadata.title"));
-    if (!title) {
-        a->error = "Out of memory.";
+    char folder[256];
+    if (!book_folder(a, files, count, check_only, folder, sizeof(folder))) {
         free(files);
         return;
     }
-    const y2_json *first = y2_json_first(y2_json_at(a->reply, "media.audioFiles"));
     Picture art = {0};
     int missing_mp3 = 0;
     // Validate all parts and the space for missing files before opening a writer.
@@ -154,31 +200,27 @@ static void transfer_book(App *a, bool check_only) {
             }
             b->started = b->updated = y2_ms();
         }
-        for (const y2_json *f = first; f; f = y2_json_next(f)) {
+        for (int i = 0; i < a->length; i++) {
             if (atomic_load(&a->cancel))
                 break;
-            if (y2_json_number(f, "exclude"))
-                continue;
-            int64_t index = y2_json_number(f, "index"), size = y2_json_number(f, "metadata.size");
-            const char *ino = y2_json_text(f, "ino");
-            const char *ext = extension(y2_json_text(f, "metadata.filename"));
-            if (!ext || !valid_id(ino) || !y2_json_at(f, "index") || index < 0 || index > UINT32_MAX ||
-                size <= 0) {
+            const Part *f = &a->parts[i];
+            int64_t index = f->index, size = f->size;
+            const char *ext = extension(f->ext);
+            if (!ext || !valid_id(f->id) || index < 0 || index > UINT32_MAX || size < 0) {
                 a->error = "Incomplete or unsupported audio details.";
                 break;
             }
             if (!pass) {
-                for (const y2_json *other = first; other != f; other = y2_json_next(other)) {
-                    if (y2_json_number(other, "exclude"))
-                        continue;
-                    if (index == y2_json_number(other, "index") ||
-                        !strcmp(ino, y2_json_text(other, "ino"))) {
+                for (int j = 0; j < i; j++) {
+                    if (index == a->parts[j].index || !strcmp(f->id, a->parts[j].id)) {
                         a->error = "Duplicate audio part.";
                         break;
                     }
                 }
                 if (a->error)
                     break;
+                if (!size)
+                    b->unknown = true;
             }
             parts++;
             if (!pass) {
@@ -189,10 +231,9 @@ static void transfer_book(App *a, bool check_only) {
                 b->total += size;
                 b->parts = parts;
             }
-            char path[200];
-            snprintf(path, sizeof(path), "%s/Audiobooks/%016" PRIx64 "/%s/%010" PRId64 ".%s", storage,
-                     folder_key(a->account.url, id), title, index, ext);
-            bool mp3 = !strcmp(ext, "mp3");
+            char path[300];
+            snprintf(path, sizeof(path), "%s/%010" PRId64 ".%s", folder, index, ext);
+            bool mp3 = size > 0 && !strcmp(ext, "mp3");
             if (exists(files, count, path, size)) {
                 if (pass)
                     a->skipped++;
@@ -214,7 +255,7 @@ static void transfer_book(App *a, bool check_only) {
                 b->part = parts;
                 b->size = size;
                 b->current = 0;
-                if (!load_part(a, id, ino, path, f, mp3 ? &art : NULL))
+                if (!load_part(a, path, f, mp3 ? &art : NULL))
                     break;
             }
         }
@@ -224,9 +265,6 @@ static void transfer_book(App *a, bool check_only) {
     if (check_only)
         a->downloaded = complete && !a->error;
     if ((!check_only || complete) && !a->failed && !a->error && !atomic_load(&a->cancel)) {
-        char folder[180];
-        snprintf(folder, sizeof(folder), "%s/Audiobooks/%016" PRIx64 "/%s", storage,
-                 folder_key(a->account.url, id), title);
         bool cover = false;
         for (int i = 0; i < count; i++) {
             size_t n = strlen(folder);
@@ -241,7 +279,6 @@ static void transfer_book(App *a, bool check_only) {
         }
     }
     free(art.data);
-    free(title);
     free(files);
 }
 

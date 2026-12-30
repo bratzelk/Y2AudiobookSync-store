@@ -89,9 +89,9 @@ int book_rows(App *a, const char *title, const y2_item *rows, const char *const 
     }
 }
 
-bool details(App *a, const y2_json *item) {
+bool details(App *a) {
     y2_program *p = a->p;
-    const char *id = y2_json_text(item, "id");
+    const char *id = a->book.id;
     bool add = false;
     while (!a->end) {
         State state = a->downloaded ? SAVED : state_for(id);
@@ -104,10 +104,8 @@ bool details(App *a, const y2_json *item) {
         if (y2_lit(p)) {
             y2_fill(p, 0, 0, 480, 360, y2_style.background);
             draw_cover(p, id, 18, 20, 152);
-            clipped(186, 32, 274, y2_json_text(item, "media.metadata.title"), y2_style.text, Y2_NORMAL,
-                    p);
-            clipped(186, 83, 274, y2_json_text(item, "media.metadata.authorName"), y2_style.dim,
-                    Y2_SMALL, p);
+            clipped(186, 32, 274, a->book.title, y2_style.text, Y2_NORMAL, p);
+            clipped(186, 83, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
             y2_text_sized(p, 186, 128,
                           !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
                           y2_style.accent, Y2_SMALL);

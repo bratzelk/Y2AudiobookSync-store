@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include "shelf.h"
+#include "service.h"
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,23 +22,72 @@ bool valid_id(const char *id) {
            !id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")];
 }
 
-static bool valid_url(const char *url) {
-    return !strncmp(url, "https://", 8) && url[8] && url[8] != '/' && !strpbrk(url, "@?# \\\t\r\n");
+const Service *service(const App *a) {
+    if (!strcmp(a->account.service, audiobookshelf.id))
+        return &audiobookshelf;
+    if (!strcmp(a->account.service, bookorbit.id))
+        return &bookorbit;
+    return NULL;
 }
 
-static bool valid_key(const char *key) {
+static bool private_ip(const char *host) {
+    char ip[16];
+    size_t n = strcspn(host, ":/");
+    if (!n || n >= sizeof(ip))
+        return false;
+    memcpy(ip, host, n);
+    ip[n] = 0;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) != 1)
+        return false;
+    uint32_t v = ntohl(addr.s_addr);
+    return (v >> 24) == 10 || (v >> 20) == 0xac1 || (v >> 16) == 0xc0a8;
+}
+
+static bool valid_url(const char *url) {
+    if (strpbrk(url, "@?# \\\t\r\n"))
+        return false;
+    if (!strncmp(url, "https://", 8))
+        return url[8] && url[8] != '/' && url[8] != ':';
+    if (strncmp(url, "http://", 7) || !private_ip(url + 7))
+        return false;
+    const char *p = url + 7 + strcspn(url + 7, ":/");
+    if (*p == ':') {
+        p++;
+        size_t n = strspn(p, "0123456789");
+        if (!n || n > 5 || atoi(p) < 1 || atoi(p) > 65535)
+            return false;
+        p += n;
+    }
+    return !*p || *p == '/';
+}
+
+bool server_address(char *out, size_t capacity, const char *input) {
+    const char *prefix = strstr(input, "://") ? "" : private_ip(input) ? "http://" : "https://";
+    int n = snprintf(out, capacity, "%s%s", prefix, input);
+    if (n < 0 || (size_t)n >= capacity)
+        return false;
+    while (n && out[n - 1] == '/')
+        out[--n] = 0;
+    return valid_url(out);
+}
+
+bool valid_key(const char *key) {
     return *key && strlen(key) < sizeof(((Account *)0)->token) && !strpbrk(key, "\r\n ");
 }
 
 void restore(App *a) {
     size_t size = 0;
-    char *bytes = y2_load(a->p, "account-v1", &size);
+    char *bytes = y2_load(a->p, "account-v2", &size);
     if (bytes && size == sizeof(Account)) {
         Account copy;
         memcpy(&copy, bytes, size);
         copy.url[sizeof(copy.url) - 1] = copy.storage[sizeof(copy.storage) - 1] = 0;
         copy.token[sizeof(copy.token) - 1] = copy.refresh[sizeof(copy.refresh) - 1] = 0;
-        if (valid_url(copy.url) && valid_key(copy.token) && (!*copy.refresh || valid_key(copy.refresh)))
+        copy.service[sizeof(copy.service) - 1] = 0;
+        if ((!strcmp(copy.service, audiobookshelf.id) ||
+             (!strcmp(copy.service, bookorbit.id) && !*copy.refresh)) &&
+            valid_url(copy.url) && valid_key(copy.token) && (!*copy.refresh || valid_key(copy.refresh)))
             a->account = copy;
         if (!strcmp(copy.storage, "internal") || !strcmp(copy.storage, "sd"))
             memcpy(a->account.storage, copy.storage, sizeof(copy.storage));
@@ -52,7 +102,7 @@ void restore(App *a) {
 }
 
 static void save(App *a) {
-    if (y2_save(a->p, "account-v1", &a->account, sizeof(Account)))
+    if (y2_save(a->p, "account-v2", &a->account, sizeof(Account)))
         a->error = "Could not save changes. Check free space on the player.";
     else
         session = a->account;
@@ -70,6 +120,7 @@ void persist(App *a) {
 
 void forget(App *a) {
     snapshot(a);
+    const Service *provider = service(a);
     Account old = a->account;
     explicit_bzero(&a->account, sizeof(a->account));
     pthread_mutex_lock(&rotation);
@@ -77,20 +128,12 @@ void forget(App *a) {
     pthread_mutex_unlock(&rotation);
     if (a->error)
         a->account = old;
-    else if (*old.refresh) {
-        char header[4140], url[360], *body = NULL;
-        snprintf(header, sizeof(header), "x-refresh-token: %s", old.refresh);
-        snprintf(url, sizeof(url), "%s/logout", old.url);
-        const char *headers[] = {header, NULL};
-        int status = y2_request(a->p, url, &(y2_ask){.method = "POST", .headers = headers}, &body, NULL);
-        if (status < 200 || status >= 300)
-            a->error = "Forgot account locally. Server sign-out failed.";
-        free(body);
-    }
+    else if (*old.refresh && provider && provider->logout)
+        provider->logout(a, &old);
     explicit_bzero(&old, sizeof(old));
 }
 
-static y2_json *request(App *a, const char *route, const y2_ask *ask, int *status) {
+y2_json *request(App *a, const char *route, const y2_ask *ask, int *status) {
     char url[1600], *body = NULL;
     if (snprintf(url, sizeof(url), "%s%s", a->account.url, route) >= (int)sizeof(url)) {
         a->error = "Address too long.";
@@ -105,47 +148,37 @@ static y2_json *request(App *a, const char *route, const y2_ask *ask, int *statu
         if (*status == 401 || *status == 403)
             a->error = "Access denied. Check the account or sign in again.";
         else if (*status < 0)
-            a->error = "Check Wi-Fi, the HTTPS address and the server certificate.";
+            a->error = "Check Wi-Fi, the address and TLS certificate.";
         else
-            a->error = "Check the Audiobookshelf address including any server path.";
+            a->error = "Check the server address including any server path.";
     }
     return result;
 }
 
-static bool tokens(App *a, const char *login) {
-    char refresh[4140];
-    snprintf(refresh, sizeof(refresh), "x-refresh-token: %s", a->account.refresh);
-    const char *headers[] = {"Content-Type: application/json", login ? "x-return-tokens: true" : refresh,
-                             NULL};
-    y2_ask ask = {
-        .method = "POST", .headers = headers, .data = login, .size = login ? strlen(login) : 0};
-    int status = 0;
-    y2_json *reply = request(a, login ? "/login" : "/auth/refresh", &ask, &status);
-    if (!reply)
-        return false;
-    const char *access = y2_json_text(reply, "user.accessToken");
-    const char *next = y2_json_text(reply, "user.refreshToken");
-    if (!valid_key(access) || !valid_key(next))
-        a->error = "Missing session tokens. Try an API key.";
-    else {
-        explicit_bzero(a->account.token, sizeof(a->account.token));
-        explicit_bzero(a->account.refresh, sizeof(a->account.refresh));
-        memcpy(a->account.token, access, strlen(access) + 1);
-        memcpy(a->account.refresh, next, strlen(next) + 1);
+// Encode the printable keyboard input for JSON, including quotes and backslashes.
+char *quote(char *out, const char *text) {
+    *out++ = '"';
+    for (; *text; text++) {
+        if (*text == '"' || *text == '\\')
+            *out++ = '\\';
+        *out++ = *text;
     }
-    y2_json_free(reply);
-    return !a->error;
+    *out++ = '"';
+    *out = 0;
+    return out;
 }
 
 bool refresh_session(App *a) {
-    if (!*a->account.refresh)
+    if (!service(a) || !service(a)->refresh || !*a->account.refresh)
         return false;
+    const Service *provider = service(a);
     pthread_mutex_lock(&rotation);
-    bool ok = *session.token && !strcmp(a->account.url, session.url);
+    bool ok = *session.token && !strcmp(a->account.url, session.url) &&
+              !strcmp(a->account.service, session.service);
     if (ok && strcmp(a->account.token, session.token))
         a->account = session;
     else if (ok) {
-        ok = tokens(a, NULL);
+        ok = provider->refresh(a);
         if (ok)
             save(a);
     }
@@ -153,43 +186,111 @@ bool refresh_session(App *a) {
     return ok && !a->error;
 }
 
-void fetch(App *a) {
-    if (!a->login && !a->authenticating)
-        snapshot(a);
+y2_json *api(App *a, const char *route, const char *body) {
+    const Service *provider = service(a);
+    if (!provider) {
+        a->error = "Unknown service.";
+        return NULL;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         char auth[4140];
         snprintf(auth, sizeof(auth), "Authorization: Bearer %s", a->account.token);
-        const char *headers[] = {auth, NULL};
+        const char *headers[] = {auth, body ? "Content-Type: application/json" : NULL, NULL};
         int status = 0;
-        a->reply = request(a, a->route, &(y2_ask){.headers = headers}, &status);
-        if (status != 401 || attempt || !*a->account.refresh)
-            return;
+        y2_json *reply = request(
+            a, route, &(y2_ask){.headers = headers, .data = body, .size = body ? strlen(body) : 0},
+            &status);
+        if (status != 401 || attempt || !provider->refresh || !*a->account.refresh)
+            return reply;
         a->error = NULL;
-        if (a->authenticating ? !tokens(a, NULL) : !refresh_session(a)) {
+        if (!(a->authenticating ? provider->refresh(a) : refresh_session(a))) {
             if (!a->error)
                 a->error = "Sign in again.";
-            return;
+            return NULL;
         }
     }
+    return NULL;
+}
+
+void label(char *out, const char *text) {
+    size_t n = strnlen(text, 191);
+    while (n && ((unsigned char)text[n] & 192U) == 128U)
+        n--;
+    memcpy(out, text, n);
+    out[n] = 0;
+}
+
+bool allocate_parts(App *a, const y2_json *list) {
+    int n = 0;
+    for (const y2_json *p = y2_json_first(list); p; p = y2_json_next(p))
+        n++;
+    if (!n) {
+        a->error = "No downloadable audio.";
+        return false;
+    }
+    a->parts = calloc((size_t)n, sizeof(Part));
+    if (!a->parts)
+        a->error = "Out of memory.";
+    return a->parts != NULL;
+}
+
+void list_libraries(App *a) {
+    if (!a->authenticating)
+        snapshot(a);
+    a->libraries = calloc(1, sizeof(Libraries));
+    if (!a->libraries)
+        a->error = "Out of memory.";
+    else if (service(a))
+        service(a)->libraries(a);
+    else
+        a->error = "Unknown service.";
+}
+
+void list_books(App *a) {
+    snapshot(a);
+    a->books = calloc(1, sizeof(Books));
+    if (!a->books)
+        a->error = "Out of memory.";
+    else if (service(a))
+        service(a)->books(a);
+    else
+        a->error = "Unknown service.";
+}
+
+void load_book(App *a) {
+    snapshot(a);
+    a->length = 0;
+    if (service(a))
+        service(a)->parts(a);
+    else
+        a->error = "Unknown service.";
+    if (!a->error && !a->length)
+        a->error = "No downloadable audio.";
 }
 
 void authenticate(App *a) {
-    if (!valid_url(a->account.url))
-        a->error = "Use an HTTPS server address without credentials or a query.";
-    else if (a->login && !tokens(a, a->login))
+    const Service *provider = service(a);
+    const Credentials *c = a->credentials;
+    if (!provider || !valid_url(a->account.url)) {
+        a->error = "Invalid server.";
         return;
-    else if (!valid_key(a->account.token))
+    }
+    if (c->key)
+        memcpy(a->account.token, c->secret, sizeof(c->secret));
+    else if (!provider->login) {
+        a->error = "Use an API key for this service.";
+        return;
+    } else if (!provider->login(a, c))
+        return;
+    if (!valid_key(a->account.token)) {
         a->error = "Enter a valid API key.";
-    if (a->error)
         return;
-    a->route = "/api/libraries";
+    }
     a->authenticating = true;
-    fetch(a);
+    list_libraries(a);
     a->authenticating = false;
-    if (!a->error && !y2_json_at(a->reply, "libraries"))
-        a->error = "No library list returned.";
-    y2_json_free(a->reply);
-    a->reply = NULL;
+    free(a->libraries);
+    a->libraries = NULL;
     if (!a->error)
         persist(a);
 }
