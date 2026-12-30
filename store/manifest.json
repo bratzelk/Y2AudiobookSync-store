@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "audiobookshelf-sync",
+  "name": "Audiobookshelf Sync",
+  "version": "1.0.0-beta.5",
+  "description": "Pair by phone, browse Audiobookshelf and queue downloads for offline listening in Reborn.",
+  "api": 3,
+  "permissions": ["network", "music"],
+  "role": "app",
+  "exec": "audiobookshelf-sync"
+}

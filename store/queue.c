@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+#include "shelf.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+
+#define CAPACITY 64
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static pthread_t worker;
+static App transfer;
+static BookProgress latest;
+
+void publish_progress(BookProgress value) {
+    pthread_mutex_lock(&lock);
+    latest = value;
+    pthread_mutex_unlock(&lock);
+}
+
+static Entry jobs[CAPACITY];
+static int count;
+static bool stop;
+static atomic_int job_version;
+int queue_version(void) {
+    return atomic_load(&job_version);
+}
+
+static int find(const char *id) {
+    for (int i = 0; i < count; i++)
+        if (!strcmp(jobs[i].id, id))
+            return i;
+    return -1;
+}
+
+static int waiting(void) {
+    for (int i = 0; i < count; i++)
+        if (jobs[i].state == WAITING)
+            return i;
+    return -1;
+}
+
+bool pending(void) {
+    pthread_mutex_lock(&lock);
+    bool busy = waiting() >= 0;
+    for (int i = 0; i < count; i++)
+        if (jobs[i].state == ACTIVE)
+            busy = true;
+    pthread_mutex_unlock(&lock);
+    return busy;
+}
+
+void clear_history(void) {
+    pthread_mutex_lock(&lock);
+    count = 0;
+    pthread_mutex_unlock(&lock);
+}
+
+State state_for(const char *id) {
+    pthread_mutex_lock(&lock);
+    int i = find(id);
+    State state = i < 0 ? ABSENT : jobs[i].state;
+    pthread_mutex_unlock(&lock);
+    return state;
+}
+
+static void remove_at(int index) {
+    count--;
+    memmove(jobs + index, jobs + index + 1, (size_t)(count - index) * sizeof(Entry));
+}
+
+bool enqueue(const char *id, const char *title) {
+    if (!valid_id(id))
+        return false;
+    pthread_mutex_lock(&lock);
+    int i = find(id);
+    bool ok = i < 0 || jobs[i].state == FAILED;
+    if (ok) {
+        if (i >= 0)
+            remove_at(i);
+        if (count == CAPACITY) {
+            for (int n = 0; n < count; n++)
+                if (jobs[n].state == SAVED) {
+                    remove_at(n);
+                    break;
+                }
+        }
+        ok = count < CAPACITY;
+        if (ok) {
+            Entry *job = &jobs[count++];
+            *job = (Entry){.state = WAITING};
+            snprintf(job->id, sizeof(job->id), "%s", id);
+            snprintf(job->title, sizeof(job->title), "%.191s", title);
+            pthread_cond_signal(&wake);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+
+static const char *process(const char *id) {
+    char route[160];
+    snprintf(route, sizeof(route), "/api/items/%s?expanded=1", id);
+    transfer.route = route;
+    transfer.error = NULL;
+    transfer.blocked = false;
+    fetch(&transfer);
+    if (!transfer.error) {
+        if (strcmp(y2_json_text(transfer.reply, "id"), id))
+            transfer.error = "Unexpected book";
+        else if (!atomic_load(&transfer.cancel))
+            download(&transfer);
+    }
+    y2_json_free(transfer.reply);
+    transfer.reply = NULL;
+    if (atomic_load(&transfer.cancel))
+        return "Stopped";
+    if (transfer.error)
+        return transfer.error;
+    return transfer.failed ? "Some parts failed" : NULL;
+}
+
+static void *consume(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&lock);
+    while (!stop) {
+        int i = waiting();
+        if (i < 0) {
+            pthread_cond_wait(&wake, &lock);
+            continue;
+        }
+        jobs[i].state = ACTIVE;
+        atomic_fetch_add(&job_version, 1);
+        Entry current = jobs[i];
+        atomic_store(&transfer.cancel, false);
+        latest = (BookProgress){0};
+        pthread_mutex_unlock(&lock);
+        y2_keep_awake(transfer.p, true);
+        const char *error = process(current.id);
+        y2_keep_awake(transfer.p, false);
+        pthread_mutex_lock(&lock);
+        i = find(current.id);
+        if (i >= 0) {
+            jobs[i].state = error ? FAILED : SAVED;
+            jobs[i].error = error;
+            atomic_fetch_add(&job_version, 1);
+        }
+        if (transfer.blocked && error) {
+            for (int n = 0; n < count; n++)
+                if (jobs[n].state == WAITING) {
+                    jobs[n].state = FAILED;
+                    jobs[n].error = error;
+                }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+bool queue_start(y2_program *p) {
+    transfer.p = p;
+    return !pthread_create(&worker, NULL, consume, NULL);
+}
+
+void queue_stop(void) {
+    pthread_mutex_lock(&lock);
+    stop = true;
+    atomic_store(&transfer.cancel, true);
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+    pthread_join(worker, NULL);
+    explicit_bzero(&transfer.account, sizeof(transfer.account));
+}
+
+static void change_job(Entry entry) {
+    if (entry.state == FAILED) {
+        enqueue(entry.id, entry.title);
+        return;
+    }
+    pthread_mutex_lock(&lock);
+    int i = find(entry.id);
+    if (i >= 0 && jobs[i].state == entry.state) {
+        if (entry.state == WAITING)
+            remove_at(i);
+        if (entry.state == ACTIVE)
+            atomic_store(&transfer.cancel, true);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static void draw_progress(y2_program *p, int y, uint32_t ink, BookProgress b) {
+    if (!b.total) {
+        y2_text_sized(p, 82, y + 38, "Checking book and storage…", ink, Y2_SMALL);
+        return;
+    }
+    int64_t received = b.saved + b.current;
+    int64_t done = b.existing + received;
+    double fraction = (double)done / (double)b.total;
+    int64_t now = y2_ms();
+    char eta[48] = "Estimating…";
+    if (done == b.total)
+        snprintf(eta, sizeof(eta), "Finishing…");
+    else if (now - b.updated >= 10000)
+        snprintf(eta, sizeof(eta), "No data for 10s+");
+    else if (received && now - b.started >= 1000) {
+        double elapsed = (double)(now - b.started) / 1000.0;
+        double seconds = (double)(b.total - done) / (double)received * elapsed;
+        if (seconds >= 86400)
+            snprintf(eta, sizeof(eta), "Over a day left");
+        else if (seconds >= 3600)
+            snprintf(eta, sizeof(eta), "~%dh %dm left", (int)seconds / 3600, (int)seconds / 60 % 60);
+        else if (seconds >= 60)
+            snprintf(eta, sizeof(eta), "~%dm %ds left", (int)seconds / 60, (int)seconds % 60);
+        else
+            snprintf(eta, sizeof(eta), "~%ds left", (int)seconds + 1);
+    }
+    char line[128], have[32], all[32];
+    snprintf(line, sizeof(line), "Part %d of %d  ·  %s", b.part, b.parts, eta);
+    clipped(82, y + 38, 378, line, ink, Y2_SMALL, p);
+    y2_fill(p, 20, y + 73, 440, 9, ink == y2_style.text ? 0x38465a : 0xe19b50);
+    y2_fill(p, 20, y + 73, (int)(440 * fraction), 9, ink == y2_style.text ? y2_style.accent : ink);
+    y2_size_text(done, have, sizeof(have));
+    y2_size_text(b.total, all, sizeof(all));
+    snprintf(line, sizeof(line), "%d%%  ·  %s of %s", (int)(100 * fraction), have, all);
+    clipped(20, y + 91, 298, line, ink, Y2_SMALL, p);
+}
+
+static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b) {
+    y2_program *p = a->p;
+    y2_fill(p, 0, 0, y2_width(p), y2_height(p), y2_style.background);
+    y2_text(p, 18, 10, "Download queue", y2_style.text);
+    if (!n)
+        y2_text(p, 18, 78, "No downloads yet", y2_style.dim);
+    int y = 56;
+    for (int i = 0; i < n; i++) {
+        Entry *e = visible + i;
+        uint32_t ink = i == cursor ? y2_style.on_accent : y2_style.text;
+        if (i == cursor)
+            y2_fill(p, 8, y, 464, e->state == ACTIVE ? 126 : 70, y2_style.accent);
+        draw_cover(p, e->id, 18, y + 9, 52);
+        clipped(82, y + 3, 378, e->title, ink, Y2_NORMAL, p);
+        const char *status = "Saved";
+        char note[240];
+        if (e->state == ACTIVE) {
+            draw_progress(p, y, ink, b);
+            if (i == cursor)
+                y2_text_sized(p, 324, y + 91, "Select to stop", ink, Y2_SMALL);
+            y += 130;
+            continue;
+        } else if (e->state == WAITING)
+            status = "Waiting · Select to remove";
+        else if (e->state == FAILED) {
+            snprintf(note, sizeof(note), "Retry · %s", e->error);
+            status = note;
+        }
+        clipped(82, y + 38, 378, status, ink, Y2_SMALL, p);
+        y += 74;
+    }
+    y2_present(p);
+}
+
+void queue_page(App *a) {
+    int at = -1;
+    for (;;) {
+        Entry visible[3];
+        pthread_mutex_lock(&lock);
+        int total = count;
+        if (at < 0) {
+            at = 0;
+            for (int i = 0; i < total; i++)
+                if (jobs[i].state == ACTIVE)
+                    at = i;
+        }
+        BookProgress b = latest;
+        if (at >= total)
+            at = total ? total - 1 : 0;
+        int first = at > 2 ? at - 2 : 0;
+        int n = total - first > 3 ? 3 : total - first;
+        memcpy(visible, jobs + first, (size_t)n * sizeof(Entry));
+        pthread_mutex_unlock(&lock);
+        if (y2_lit(a->p))
+            draw_queue(a, visible, n, at - first, b);
+        y2_event e = y2_wait(a->p, 250);
+        if (e.kind == Y2_END) {
+            a->end = true;
+            return;
+        }
+        if (e.kind == Y2_RELEASED && e.button == Y2_BACK)
+            return;
+        if (e.kind != Y2_PRESSED)
+            continue;
+        if (e.button == Y2_WHEEL_ON && at + 1 < total)
+            at++;
+        else if (e.button == Y2_WHEEL_BACK && at)
+            at--;
+        else if (e.button == Y2_SELECT && n)
+            change_job(visible[at - first]);
+    }
+}
