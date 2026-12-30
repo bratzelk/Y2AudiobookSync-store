@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     char id[101], title[192], ext[8];
     int64_t index, size;
+    bool present;
 } Part;
 typedef struct {
     Library items[128];

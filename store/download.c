@@ -147,18 +147,21 @@ static bool load_part(App *a, const char *path, const Part *file, const Picture 
     return !a->error;
 }
 
-static void transfer_book(App *a, bool check_only) {
-    bool complete = true;
-    BookProgress *b = &a->progress;
-    *b = (BookProgress){0};
-    a->saved = a->failed = a->skipped = 0;
-    const char *id = a->book.id;
+typedef struct {
+    y2_music_file *files;
+    int count, missing_mp3;
+    int64_t space;
+    char folder[256];
+    Picture art;
+} Transfer;
+
+static void destination(App *a, Transfer *t, bool check_only) {
     const char *storage = a->account.storage;
     a->blocked = true;
     locations(a);
     if (a->error)
         return;
-    int64_t space = -1;
+    t->space = -1;
     for (int i = 0; i < a->count; i++) {
         if (strcmp(a->places[i].id, storage))
             continue;
@@ -166,120 +169,139 @@ static void transfer_book(App *a, bool check_only) {
             a->error = a->places[i].problem;
             return;
         }
-        space = a->places[i].free;
+        t->space = a->places[i].free;
     }
-    if (space < 0) {
+    if (t->space < 0) {
         a->error = "Storage missing. Choose another destination.";
         return;
     }
-    y2_music_file *files = NULL;
-    int count = y2_music_list(a->p, storage, &files);
-    if (count < 0) {
+
+    t->count = y2_music_list(a->p, storage, &t->files);
+    if (t->count < 0) {
         a->error = y2_music_problem(errno);
         return;
     }
     a->blocked = false;
-    char folder[256];
-    if (!book_folder(a, files, count, check_only, folder, sizeof(folder))) {
-        free(files);
-        return;
+    book_folder(a, t->files, t->count, check_only, t->folder, sizeof(t->folder));
+}
+
+static bool validate_part(App *a, int i) {
+    const Part *f = &a->parts[i];
+    if (!valid_id(f->id) || f->index < 0 || f->index > UINT32_MAX || f->size < 0) {
+        a->error = "Incomplete or unsupported audio details.";
+        return false;
     }
-    Picture art = {0};
-    int missing_mp3 = 0;
-    // Validate all parts and the space for missing files before opening a writer.
-    for (int pass = 0; pass < (check_only ? 1 : 2) && !a->error; pass++) {
-        int parts = 0;
-        if (pass) {
-            if (missing_mp3 && !atomic_load(&a->cancel)) {
-                art = fetch_picture(a, id);
-                if (space < (tag_space(art.size) - tag_space(0)) * missing_mp3) {
-                    a->blocked = true;
-                    a->error = "Not enough space for artwork.";
-                    break;
-                }
-            }
-            b->started = b->updated = y2_ms();
+    for (int j = 0; j < i; j++) {
+        if (f->index == a->parts[j].index || !strcmp(f->id, a->parts[j].id)) {
+            a->error = "Duplicate audio part.";
+            return false;
         }
-        for (int i = 0; i < a->length; i++) {
-            if (atomic_load(&a->cancel))
-                break;
-            const Part *f = &a->parts[i];
-            int64_t index = f->index, size = f->size;
-            const char *ext = extension(f->ext);
-            if (!ext || !valid_id(f->id) || index < 0 || index > UINT32_MAX || size < 0) {
-                a->error = "Incomplete or unsupported audio details.";
-                break;
-            }
-            if (!pass) {
-                for (int j = 0; j < i; j++) {
-                    if (index == a->parts[j].index || !strcmp(f->id, a->parts[j].id)) {
-                        a->error = "Duplicate audio part.";
-                        break;
-                    }
-                }
-                if (a->error)
-                    break;
-                if (!size)
-                    b->unknown = true;
-            }
-            parts++;
-            if (!pass) {
-                if (size > INT64_MAX - b->total) {
-                    a->error = "Invalid total book size.";
-                    break;
-                }
-                b->total += size;
-                b->parts = parts;
-            }
-            char path[300];
-            snprintf(path, sizeof(path), "%s/%010" PRId64 ".%s", folder, index, ext);
-            bool mp3 = size > 0 && !strcmp(ext, "mp3");
-            if (exists(files, count, path, size)) {
-                if (pass)
-                    a->skipped++;
-                else
-                    b->existing += size;
-            } else if (!pass) {
-                complete = false;
-                if (mp3)
-                    missing_mp3++;
-                int64_t extra = mp3 ? tag_space(0) : 0;
-                if (!check_only && size > space - extra) {
-                    a->blocked = true;
-                    a->error = "Not enough free space for this book.";
-                    break;
-                }
-                if (!check_only)
-                    space -= size + extra;
-            } else {
-                b->part = parts;
-                b->size = size;
-                b->current = 0;
-                if (!load_part(a, path, f, mp3 ? &art : NULL))
-                    break;
-            }
-        }
-        if (!parts && !a->error && !atomic_load(&a->cancel))
-            a->error = "No downloadable audio.";
     }
+    if (f->size > INT64_MAX - a->progress.total) {
+        a->error = "Invalid total book size.";
+        return false;
+    }
+    return true;
+}
+
+// Validate every part before opening the first writer.
+static void plan_book(App *a, Transfer *t, bool check_only) {
+    BookProgress *b = &a->progress;
+    b->parts = a->length;
+    for (int i = 0; i < a->length; i++) {
+        if (atomic_load(&a->cancel) || !validate_part(a, i))
+            return;
+        Part *f = &a->parts[i];
+        const char *ext = extension(f->ext);
+        if (!ext) {
+            a->error = "Unsupported audio format.";
+            return;
+        }
+        if (!f->size)
+            b->unknown = true;
+        b->total += f->size;
+        char path[300];
+        snprintf(path, sizeof(path), "%s/%010" PRId64 ".%s", t->folder, f->index, ext);
+        f->present = exists(t->files, t->count, path, f->size);
+        if (f->present) {
+            b->existing += f->size;
+            a->skipped++;
+            continue;
+        }
+        if (check_only)
+            continue;
+        bool mp3 = f->size > 0 && !strcmp(ext, "mp3");
+        if (mp3)
+            t->missing_mp3++;
+        int64_t extra = mp3 ? tag_space(0) : 0;
+        if (f->size > t->space - extra) {
+            a->blocked = true;
+            a->error = "Not enough free space for this book.";
+            return;
+        }
+        t->space -= f->size + extra;
+    }
+}
+
+static void save_parts(App *a, Transfer *t) {
+    if (t->missing_mp3) {
+        t->art = fetch_picture(a, a->book.id);
+        if (t->space < (tag_space(t->art.size) - tag_space(0)) * t->missing_mp3) {
+            a->blocked = true;
+            a->error = "Not enough space for artwork.";
+            return;
+        }
+    }
+    BookProgress *b = &a->progress;
+    b->started = b->updated = y2_ms();
+    for (int i = 0; i < a->length && !atomic_load(&a->cancel); i++) {
+        const Part *f = &a->parts[i];
+        if (f->present)
+            continue;
+        const char *ext = extension(f->ext);
+        if (!ext) {
+            a->error = "Unsupported audio format.";
+            return;
+        }
+        char path[300];
+        snprintf(path, sizeof(path), "%s/%010" PRId64 ".%s", t->folder, f->index, ext);
+        b->part = i + 1;
+        b->size = f->size;
+        b->current = 0;
+        bool mp3 = f->size > 0 && !strcmp(ext, "mp3");
+        if (!load_part(a, path, f, mp3 ? &t->art : NULL))
+            return;
+    }
+}
+
+static void ensure_cover(App *a, Transfer *t) {
+    size_t n = strlen(t->folder);
+    for (int i = 0; i < t->count; i++) {
+        const char *path = t->files[i].path;
+        if (!strncmp(path, t->folder, n) &&
+            (!strcmp(path + n, "/cover.png") || !strcmp(path + n, "/cover.jpg")))
+            return;
+    }
+    if (!t->missing_mp3)
+        t->art = fetch_picture(a, a->book.id);
+    save_picture(a, &t->art, t->folder);
+}
+
+static void transfer_book(App *a, bool check_only) {
+    Transfer t = {0};
+    a->progress = (BookProgress){0};
+    a->saved = a->failed = a->skipped = 0;
+    destination(a, &t, check_only);
+    if (!a->error)
+        plan_book(a, &t, check_only);
     if (check_only)
-        a->downloaded = complete && !a->error;
-    if ((!check_only || complete) && !a->failed && !a->error && !atomic_load(&a->cancel)) {
-        bool cover = false;
-        for (int i = 0; i < count; i++) {
-            size_t n = strlen(folder);
-            if (!strncmp(files[i].path, folder, n) &&
-                (!strcmp(files[i].path + n, "/cover.png") || !strcmp(files[i].path + n, "/cover.jpg")))
-                cover = true;
-        }
-        if (!cover) {
-            if (!missing_mp3)
-                art = fetch_picture(a, id);
-            save_picture(a, &art, folder);
-        }
-    }
-    free(art.data);
-    free(files);
+        a->downloaded = !a->error && a->skipped == a->length;
+    else if (!a->error && !atomic_load(&a->cancel))
+        save_parts(a, &t);
+    if ((!check_only || a->downloaded) && !a->failed && !a->error && !atomic_load(&a->cancel))
+        ensure_cover(a, &t);
+    free(t.art.data);
+    free(t.files);
 }
 
 void download(App *a) {
