@@ -128,8 +128,11 @@ void forget(App *a) {
     pthread_mutex_unlock(&rotation);
     if (a->error)
         a->account = old;
-    else if (*old.refresh && provider && provider->logout)
-        provider->logout(a, &old);
+    else {
+        discard_resume(a->p);
+        if (*old.refresh && provider && provider->logout)
+            provider->logout(a, &old);
+    }
     explicit_bzero(&old, sizeof(old));
 }
 

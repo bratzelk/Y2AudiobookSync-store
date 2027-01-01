@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "shelf.h"
+#include "resume.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -96,79 +96,42 @@ static bool audio_start(const unsigned char *p, size_t size) {
     return size >= 3 && p[0] == 255 && (p[1] & 230U) == 226U && (p[2] & 12U) != 12U;
 }
 
-// Use bounded HTTP ranges since y2_request buffers its answer. Never append a
-// full-body response to an earlier range or commit a short transfer.
-int tagged_download(App *a, const char *url, const char *auth, const char *path, const Part *file,
-                    const Picture *art) {
-    int64_t size = a->progress.size;
-    int64_t extra = tag_space(art->size);
-    if (size > INT64_MAX - extra)
-        return -1;
-    int64_t offset = 0;
-    size_t skip = 0;
-    unsigned char prefix[3] = {0};
-    size_t checked = 0;
-    y2_music *out = NULL;
-    int result = -1;
-    while (offset < size && !atomic_load(&a->cancel)) {
-        int64_t want = size - offset;
-        if (want > 1048576)
-            want = 1048576;
-        char range[96], *data = NULL;
-        snprintf(range, sizeof(range), "Range: bytes=%" PRId64 "-%" PRId64, offset, offset + want - 1);
-        const char *headers[] = {auth, range, "Accept-Encoding: identity", NULL};
-        size_t n = 0;
-        int status = y2_request(a->p, url, &(y2_ask){.headers = headers}, &data, &n);
-        if (!data || !((status == 206 && (int64_t)n == want) ||
-                       (status == 200 && !offset && (int64_t)n == size))) {
-            free(data);
-            if (status != 200 && status != 206)
-                result = status;
-            else
-                errno = EBADMSG;
-            break;
+static bool write_audio(y2_music *out, unsigned char prefix[3], size_t *checked, const char *data,
+                        size_t n) {
+    if (*checked < 3) {
+        size_t take = 3 - *checked;
+        if (take > n)
+            take = n;
+        memcpy(prefix + *checked, data, take);
+        *checked += take;
+        if (*checked == 3 && !audio_start(prefix, *checked)) {
+            errno = EBADMSG;
+            return false;
         }
-        if (!offset) {
-            if (!old_tag((const unsigned char *)data, n, &skip) || (int64_t)skip >= size) {
-                free(data);
-                errno = EBADMSG;
-                break;
-            }
-            out = y2_music_add(a->p, path, size + extra);
-            if (!out || write_tag(out, a, file, art, skip)) {
-                free(data);
-                break;
-            }
-        }
-        size_t start = skip < n ? skip : n;
-        skip -= start;
-        if (n > start) {
-            if (checked < sizeof(prefix)) {
-                size_t take = sizeof(prefix) - checked;
-                if (take > n - start)
-                    take = n - start;
-                memcpy(prefix + checked, data + start, take);
-                checked += take;
-                if (checked == sizeof(prefix) && !audio_start(prefix, checked)) {
-                    free(data);
-                    errno = EBADMSG;
-                    break;
-                }
-            }
-            if (y2_music_write(out, data + start, n - start)) {
-                free(data);
-                break;
-            }
-        }
-        free(data);
-        offset += (int64_t)n;
-        a->progress.current = offset;
-        a->progress.updated = y2_ms();
-        publish_progress(a->progress);
     }
-    if (checked == sizeof(prefix) && offset == size && !atomic_load(&a->cancel))
-        return y2_music_keep(out) ? -1 : 200;
-    if (out)
+    return y2_music_write(out, data, n) == 0;
+}
+
+y2_music *open_audio(App *a, const char *path, const Part *file, const Picture *art, const char *data,
+                     size_t n, AudioWriter *w) {
+    if (!art)
+        return y2_music_add(a->p, path, file->size);
+    if (!old_tag((const unsigned char *)data, n, &w->skip) || (int64_t)w->skip >= file->size) {
+        errno = EBADMSG;
+        return NULL;
+    }
+    y2_music *out = y2_music_add(a->p, path, file->size + tag_space(art->size));
+    if (out && write_tag(out, a, file, art, w->skip)) {
         y2_music_drop(out);
-    return result;
+        return NULL;
+    }
+    return out;
+}
+
+bool append_audio(AudioWriter *w, const char *data, size_t n, bool mp3) {
+    if (!mp3)
+        return y2_music_write(w->out, data, n) == 0;
+    size_t start = w->skip < n ? w->skip : n;
+    w->skip -= start;
+    return start == n || write_audio(w->out, w->prefix, &w->checked, data + start, n - start);
 }

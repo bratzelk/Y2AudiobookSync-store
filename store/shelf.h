@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     int part, parts;
     bool unknown;
-    int64_t total, existing, saved, current, size, started, updated;
+    int64_t total, existing, saved, current, size, started, updated, reused;
 } BookProgress;
 void publish_progress(BookProgress value);
 
@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     char id[101], title[192], ext[8];
     int64_t index, size;
+    char revision[192];
     bool present;
 } Part;
 typedef struct {
@@ -71,6 +72,7 @@ bool phone_setup(App *a, Credentials *input);
 typedef enum { ABSENT, WAITING, ACTIVE, SAVED, FAILED } State;
 typedef struct {
     char id[101], title[192];
+    int failed, missing;
     State state;
     const char *error;
 } Entry;
@@ -92,7 +94,10 @@ Picture fetch_picture(App *a, const char *id);
 void save_picture(App *a, const Picture *art, const char *folder);
 int64_t tag_space(size_t picture);
 bool tagged_size(int64_t extra);
-int tagged_download(App *a, const char *url, const char *auth, const char *path, const Part *file,
+void discard_resume(y2_program *p);
+uint64_t folder_key(const char *url, const char *id);
+#define RANGE_BYTES 1048576
+int ranged_download(App *a, const char *url, const char *auth, const char *path, const Part *file,
                     const Picture *art);
 bool art_start(y2_program *p);
 void art_stop(void);

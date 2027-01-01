@@ -71,6 +71,7 @@ static void parts(App *a) {
             const char *id = y2_json_text(f, "fileId"), *format = y2_json_text(f, "format");
             p->index = a->length;
             p->size = y2_json_number(f, "sizeBytes");
+            label(p->revision, y2_json_text(f, "etag"));
             if (!numeric(id) || strlen(format) >= sizeof(p->ext) || p->size < 0) {
                 a->error = "Invalid audio manifest.";
                 break;

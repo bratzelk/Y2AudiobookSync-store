@@ -211,9 +211,7 @@ static void books(App *a, const char *library, const char *title) {
             if (at < 0)
                 break;
             if (at == 0) {
-                if (*query)
-                    *query = 0;
-                else if (answer(a, y2_enter_text(a->p, "Search books", query, sizeof(query))) < 0)
+                if (*query || answer(a, y2_enter_text(a->p, "Search books", query, sizeof(query))) < 0)
                     *query = 0;
                 page = 0;
                 break;
@@ -297,7 +295,7 @@ int main(void) {
         if (at == 2)
             message(&a, "Offline listening",
                     "Choose a book and add it to the queue. Keep browsing while it downloads. Press "
-                    "Play in the book list to see progress. Select an active book to stop it.\n\nExit "
+                    "Play for the queue. Back stops the active book. Play returns to browsing.\n\nExit "
                     "before removing the SD card. Listen in Reborn.");
         if (at == 3)
             queue_page(&a);

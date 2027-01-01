@@ -99,6 +99,7 @@ bool enqueue(const char *id, const char *title) {
 }
 
 static const char *process(const char *id) {
+    transfer.failed = transfer.saved = transfer.skipped = transfer.length = 0;
     transfer.error = NULL;
     transfer.blocked = false;
     transfer.book = (Book){0};
@@ -110,9 +111,7 @@ static const char *process(const char *id) {
     transfer.parts = NULL;
     if (atomic_load(&transfer.cancel))
         return "Stopped";
-    if (transfer.error)
-        return transfer.error;
-    return transfer.failed ? "Some parts failed" : NULL;
+    return transfer.error;
 }
 
 static void *consume(void *unused) {
@@ -136,8 +135,10 @@ static void *consume(void *unused) {
         pthread_mutex_lock(&lock);
         i = find(current.id);
         if (i >= 0) {
-            jobs[i].state = error ? FAILED : SAVED;
+            jobs[i].state = error || transfer.failed ? FAILED : SAVED;
             jobs[i].error = error;
+            jobs[i].failed = transfer.failed;
+            jobs[i].missing = transfer.length - transfer.saved - transfer.skipped;
             atomic_fetch_add(&job_version, 1);
         }
         if (transfer.blocked && error) {
@@ -199,6 +200,7 @@ static void draw_progress(y2_program *p, int y, uint32_t ink, BookProgress b) {
     }
     int64_t received = b.saved + b.current;
     int64_t done = b.existing + received;
+    received -= b.reused;
     double fraction = (double)done / (double)b.total;
     int64_t now = y2_ms();
     char eta[48] = "Estimating…";
@@ -206,7 +208,7 @@ static void draw_progress(y2_program *p, int y, uint32_t ink, BookProgress b) {
         snprintf(eta, sizeof(eta), "Finishing…");
     else if (now - b.updated >= 10000)
         snprintf(eta, sizeof(eta), "No data for 10s+");
-    else if (received && now - b.started >= 1000) {
+    else if (received > 0 && now - b.started >= 1000) {
         double elapsed = (double)(now - b.started) / 1000.0;
         double seconds = (double)(b.total - done) / (double)received * elapsed;
         if (seconds >= 86400)
@@ -229,10 +231,21 @@ static void draw_progress(y2_program *p, int y, uint32_t ink, BookProgress b) {
     clipped(20, y + 91, 298, line, ink, Y2_SMALL, p);
 }
 
+static void failure_text(const Entry *e, char *note, size_t capacity) {
+    if (!e->failed)
+        snprintf(note, capacity, "Retry · %s", e->error);
+    else if (e->error)
+        snprintf(note, capacity, "%d failed · %d left · %s", e->failed, e->missing, e->error);
+    else
+        snprintf(note, capacity, "%d %s failed · Select to retry", e->failed,
+                 e->failed == 1 ? "part" : "parts");
+}
+
 static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b) {
     y2_program *p = a->p;
     y2_fill(p, 0, 0, y2_width(p), y2_height(p), y2_style.background);
     y2_text(p, 18, 10, "Download queue", y2_style.text);
+    y2_text_sized(p, 320, 15, "Play: browse", y2_style.accent, Y2_SMALL);
     if (!n)
         y2_text(p, 18, 78, "No downloads yet", y2_style.dim);
     int y = 56;
@@ -247,14 +260,13 @@ static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b
         char note[240];
         if (e->state == ACTIVE) {
             draw_progress(p, y, ink, b);
-            if (i == cursor)
-                y2_text_sized(p, 324, y + 91, "Select to stop", ink, Y2_SMALL);
+            y2_text_sized(p, 324, y + 91, "Back to stop", ink, Y2_SMALL);
             y += 130;
             continue;
         } else if (e->state == WAITING)
             status = "Waiting · Select to remove";
         else if (e->state == FAILED) {
-            snprintf(note, sizeof(note), "Retry · %s", e->error);
+            failure_text(e, note, sizeof(note));
             status = note;
         }
         clipped(82, y + 38, 378, status, ink, Y2_SMALL, p);
@@ -263,7 +275,25 @@ static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b
     y2_present(p);
 }
 
+// Target the job shown when the button was pressed. Never stop its successor.
+static void active_locked(Entry *active) {
+    for (int i = 0; i < count; i++)
+        if (jobs[i].state == ACTIVE)
+            *active = jobs[i];
+}
+
+static int queue_input(y2_event e, int at, int total, Entry selected) {
+    if (e.button == Y2_WHEEL_ON && at + 1 < total)
+        return at + 1;
+    if (e.button == Y2_WHEEL_BACK && at)
+        return at - 1;
+    if (e.button == Y2_SELECT && total)
+        change_job(selected);
+    return at;
+}
+
 void queue_page(App *a) {
+    Entry back = {0};
     int at = -1;
     for (;;) {
         Entry visible[3];
@@ -278,6 +308,8 @@ void queue_page(App *a) {
         BookProgress b = latest;
         if (at >= total)
             at = total ? total - 1 : 0;
+        Entry active = {0};
+        active_locked(&active);
         int first = at > 2 ? at - 2 : 0;
         int n = total - first > 3 ? 3 : total - first;
         memcpy(visible, jobs + first, (size_t)n * sizeof(Entry));
@@ -289,15 +321,20 @@ void queue_page(App *a) {
             a->end = true;
             return;
         }
-        if (e.kind == Y2_RELEASED && e.button == Y2_BACK)
-            return;
+        if (e.kind == Y2_RELEASED && e.button == Y2_BACK) {
+            if (back.state != ACTIVE)
+                return;
+            change_job(back);
+            back = (Entry){0};
+            continue;
+        }
         if (e.kind != Y2_PRESSED)
             continue;
-        if (e.button == Y2_WHEEL_ON && at + 1 < total)
-            at++;
-        else if (e.button == Y2_WHEEL_BACK && at)
-            at--;
-        else if (e.button == Y2_SELECT && n)
-            change_job(visible[at - first]);
+        if (e.button == Y2_PLAY)
+            return;
+        if (e.button == Y2_BACK)
+            back = active;
+        if (n)
+            at = queue_input(e, at, total, visible[at - first]);
     }
 }

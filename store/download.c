@@ -37,7 +37,7 @@ static const char *extension(const char *filename) {
 }
 
 // Keep different servers and books separate without putting addresses in filenames.
-static uint64_t folder_key(const char *url, const char *id) {
+uint64_t folder_key(const char *url, const char *id) {
     uint64_t key = UINT64_C(14695981039346656037);
     const char *parts[] = {url, "/", id};
     for (int i = 0; i < 3; i++)
@@ -118,8 +118,11 @@ static bool load_part(App *a, const char *path, const Part *file, const Picture 
                 break;
             snprintf(bearer, sizeof(bearer), "Authorization: Bearer %s", a->account.token);
         }
-        status = art ? tagged_download(a, url, bearer, path, file, art)
-                     : y2_music_load(a->p, url, headers, path, progress, a);
+        status = 0;
+        if (art || file->size > RANGE_BYTES)
+            status = ranged_download(a, url, bearer, path, file, art);
+        if (!status && !atomic_load(&a->cancel))
+            status = y2_music_load(a->p, url, headers, path, progress, a);
     }
     int reason = errno;
     if (status == 200) {
@@ -133,9 +136,7 @@ static bool load_part(App *a, const char *path, const Part *file, const Picture 
     if (atomic_load(&a->cancel))
         return false;
     a->failed++;
-    if (status < 0 && reason == EBADMSG)
-        a->error = "Invalid audio or incomplete range.";
-    else if (status == 403)
+    if (status == 403)
         a->error = "Download permission denied.";
     else if (status == 401)
         a->error = "Session expired. Open the book again.";
@@ -144,6 +145,8 @@ static bool load_part(App *a, const char *path, const Part *file, const Picture 
         a->blocked = true;
         a->error = y2_music_problem(reason);
     }
+    // Keep going after a bad file. Never count discarded bytes as completed.
+    a->progress.current = 0;
     return !a->error;
 }
 

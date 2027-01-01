@@ -128,6 +128,7 @@ static void parts(App *a) {
                        *dot = strrchr(y2_json_text(f, "metadata.filename"), '.');
             p->index = y2_json_number(f, "index");
             p->size = y2_json_number(f, "metadata.size");
+            label(p->revision, y2_json_text(f, "metadata.mtimeMs"));
             if (!valid_id(id) || !dot || strlen(dot + 1) >= sizeof(p->ext) || !y2_json_at(f, "index") ||
                 p->size <= 0) {
                 a->error = "Incomplete audio details.";
