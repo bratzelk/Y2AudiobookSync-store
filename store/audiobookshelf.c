@@ -110,34 +110,30 @@ static void books(App *a) {
 }
 
 static void parts(App *a) {
-    char route[160];
-    snprintf(route, sizeof(route), "/api/items/%s?expanded=1", a->book.id);
-    y2_json *r = api(a, route, NULL);
+    const y2_json *list = NULL;
+    const PartSource source = {"/api/items/", "?expanded=1", "id", "media.audioFiles",
+                               "Unexpected book."};
+    y2_json *r = fetch_parts(a, source, &list);
     if (!r)
         return;
-    const y2_json *list = y2_json_at(r, "media.audioFiles");
-    if (strcmp(y2_json_text(r, "id"), a->book.id))
-        a->error = "Unexpected book.";
-    else if (allocate_parts(a, list)) {
-        metadata(&a->book, r);
-        for (const y2_json *f = y2_json_first(list); f; f = y2_json_next(f)) {
-            if (y2_json_number(f, "exclude"))
-                continue;
-            Part *p = &a->parts[a->length++];
-            const char *id = y2_json_text(f, "ino"),
-                       *dot = strrchr(y2_json_text(f, "metadata.filename"), '.');
-            p->index = y2_json_number(f, "index");
-            p->size = y2_json_number(f, "metadata.size");
-            label(p->revision, y2_json_text(f, "metadata.mtimeMs"));
-            if (!valid_id(id) || !dot || strlen(dot + 1) >= sizeof(p->ext) || !y2_json_at(f, "index") ||
-                p->size <= 0) {
-                a->error = "Incomplete audio details.";
-                break;
-            }
-            memcpy(p->id, id, strlen(id) + 1);
-            memcpy(p->ext, dot + 1, strlen(dot));
-            label(p->title, y2_json_text(f, "metaTags.tagTitle"));
+    metadata(&a->book, r);
+    for (const y2_json *f = y2_json_first(list); f; f = y2_json_next(f)) {
+        if (y2_json_number(f, "exclude"))
+            continue;
+        Part *p = &a->parts[a->length++];
+        const char *id = y2_json_text(f, "ino"),
+                   *dot = strrchr(y2_json_text(f, "metadata.filename"), '.');
+        p->index = y2_json_number(f, "index");
+        p->size = y2_json_number(f, "metadata.size");
+        label(p->revision, y2_json_text(f, "metadata.mtimeMs"));
+        if (!valid_id(id) || !dot || strlen(dot + 1) >= sizeof(p->ext) || !y2_json_at(f, "index") ||
+            p->size <= 0) {
+            a->error = "Incomplete audio details.";
+            break;
         }
+        memcpy(p->id, id, strlen(id) + 1);
+        memcpy(p->ext, dot + 1, strlen(dot));
+        label(p->title, y2_json_text(f, "metaTags.tagTitle"));
     }
     y2_json_free(r);
 }

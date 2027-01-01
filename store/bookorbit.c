@@ -56,29 +56,25 @@ static void books(App *a) {
 }
 
 static void parts(App *a) {
-    char route[160];
-    snprintf(route, sizeof(route), "/api/v1/audiobooks/%s/manifest", a->book.id);
-    y2_json *r = api(a, route, NULL);
+    const y2_json *list = NULL;
+    const PartSource source = {"/api/v1/audiobooks/", "/manifest", "book.id", "assets",
+                               "Unexpected audiobook."};
+    y2_json *r = fetch_parts(a, source, &list);
     if (!r)
         return;
-    const y2_json *list = y2_json_at(r, "assets");
-    if (strcmp(y2_json_text(r, "book.id"), a->book.id))
-        a->error = "Unexpected audiobook.";
-    else if (allocate_parts(a, list)) {
-        metadata(&a->book, y2_json_at(r, "book"));
-        for (const y2_json *f = y2_json_first(list); f; f = y2_json_next(f)) {
-            Part *p = &a->parts[a->length++];
-            const char *id = y2_json_text(f, "fileId"), *format = y2_json_text(f, "format");
-            p->index = a->length;
-            p->size = y2_json_number(f, "sizeBytes");
-            label(p->revision, y2_json_text(f, "etag"));
-            if (!numeric(id) || strlen(format) >= sizeof(p->ext) || p->size < 0) {
-                a->error = "Invalid audio manifest.";
-                break;
-            }
-            memcpy(p->id, id, strlen(id) + 1);
-            memcpy(p->ext, format, strlen(format) + 1);
+    metadata(&a->book, y2_json_at(r, "book"));
+    for (const y2_json *f = y2_json_first(list); f; f = y2_json_next(f)) {
+        Part *p = &a->parts[a->length++];
+        const char *id = y2_json_text(f, "fileId"), *format = y2_json_text(f, "format");
+        p->index = a->length;
+        p->size = y2_json_number(f, "sizeBytes");
+        label(p->revision, y2_json_text(f, "etag"));
+        if (!numeric(id) || strlen(format) >= sizeof(p->ext) || p->size < 0) {
+            a->error = "Invalid audio manifest.";
+            break;
         }
+        memcpy(p->id, id, strlen(id) + 1);
+        memcpy(p->ext, format, strlen(format) + 1);
     }
     y2_json_free(r);
 }

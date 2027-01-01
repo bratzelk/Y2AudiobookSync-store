@@ -170,6 +170,45 @@ done:
     a->parts = NULL;
 }
 
+static bool browse_page(App *a, Books *list, const char *title, char *query, size_t capacity,
+                        int *page) {
+    y2_item rows[53] = {{*query ? "Clear search" : "Search", NULL}};
+    const char *ids[51];
+    int count = 1;
+    for (int i = 0; i < list->count; i++) {
+        Book *b = &list->items[i];
+        ids[count] = b->id;
+        rows[count++] = (y2_item){b->title, b->author};
+    }
+    int last = count, next = -1;
+    if (last > 1 && list->more && *page < INT32_MAX) {
+        next = count;
+        rows[count++].label = "Next page";
+    }
+    if (*page > 0)
+        rows[count++].label = "Previous page";
+    if (last == 1)
+        message(a, "Books", "No books found.");
+    int at = 0;
+    while (!a->end) {
+        at = answer(a, book_rows(a, title, rows, ids, count, last, at));
+        if (at < 0)
+            break;
+        if (at == 0) {
+            if (*query || answer(a, y2_enter_text(a->p, "Search books", query, capacity)) < 0)
+                *query = 0;
+            *page = 0;
+            break;
+        }
+        if (at >= last) {
+            *page += at == next ? 1 : -1;
+            break;
+        }
+        book(a, &list->items[at - 1]);
+    }
+    return at >= 0;
+}
+
 static void books(App *a, const char *library, const char *title) {
     if (!valid_id(library)) {
         message(a, "Library", "Invalid library ID.");
@@ -188,42 +227,9 @@ static void books(App *a, const char *library, const char *title) {
             free(list);
             return;
         }
-        y2_item rows[53] = {{*query ? "Clear search" : "Search", NULL}};
-        const char *ids[51];
-        int count = 1;
-        for (int i = 0; i < list->count; i++) {
-            Book *b = &list->items[i];
-            ids[count] = b->id;
-            rows[count++] = (y2_item){b->title, b->author};
-        }
-        int last = count, next = -1;
-        if (last > 1 && list->more && page < INT32_MAX) {
-            next = count;
-            rows[count++].label = "Next page";
-        }
-        if (page > 0)
-            rows[count++].label = "Previous page";
-        if (last == 1)
-            message(a, "Books", "No books found.");
-        int at = 0;
-        while (!a->end) {
-            at = answer(a, book_rows(a, title, rows, ids, count, last, at));
-            if (at < 0)
-                break;
-            if (at == 0) {
-                if (*query || answer(a, y2_enter_text(a->p, "Search books", query, sizeof(query))) < 0)
-                    *query = 0;
-                page = 0;
-                break;
-            }
-            if (at >= last) {
-                page += at == next ? 1 : -1;
-                break;
-            }
-            book(a, &list->items[at - 1]);
-        }
+        bool more = browse_page(a, list, title, query, sizeof(query), &page);
         free(list);
-        if (at < 0)
+        if (!more)
             return;
     }
 }
@@ -251,6 +257,33 @@ static void browse(App *a) {
     free(list);
 }
 
+static int home_menu(App *a, bool known, int at) {
+    const char *target = !*a->account.storage                ? "Choose"
+                         : !strcmp(a->account.storage, "sd") ? "SD card"
+                                                             : "Internal";
+    y2_item rows[] = {{known ? "Browse libraries" : "Sign in", known ? service(a)->name : NULL},
+                      {"Save books to", target},
+                      {"Offline listening", NULL},
+                      {"Download queue", pending() ? "Active" : NULL},
+                      {"Forget account", NULL}};
+    return answer(a, y2_menu(a->p, "Audiobook Sync", rows, known ? 5 : 3, at));
+}
+
+static bool sign_out(App *a) {
+    if (pending()) {
+        message(a, "Downloads", "Finish downloads before signing out.");
+        return false;
+    }
+    if (answer(a, y2_confirm(a->p, "Forget account", "Clear credentials on this player? Downloads stay.",
+                             "Forget")) == 1) {
+        art_reset();
+        clear_history();
+        run(a, forget, "Signing out");
+        return true;
+    }
+    return false;
+}
+
 int main(void) {
     App a = {.p = y2_open()};
     if (!a.p)
@@ -268,15 +301,7 @@ int main(void) {
     run(&a, restore, "Opening Audiobook Sync");
     for (int at = 0; !a.end;) {
         bool known = *a.account.token != 0;
-        const char *target = !*a.account.storage                ? "Choose"
-                             : !strcmp(a.account.storage, "sd") ? "SD card"
-                                                                : "Internal";
-        y2_item rows[] = {{known ? "Browse libraries" : "Sign in", known ? service(&a)->name : NULL},
-                          {"Save books to", target},
-                          {"Offline listening", NULL},
-                          {"Download queue", pending() ? "Active" : NULL},
-                          {"Forget account", NULL}};
-        at = answer(&a, y2_menu(a.p, "Audiobook Sync", rows, known ? 5 : 3, at));
+        at = home_menu(&a, known, at);
         if (at == Y2_WENT_BACK && pending()) {
             queue_page(&a);
             at = 0;
@@ -299,20 +324,8 @@ int main(void) {
                     "before removing the SD card. Listen in Reborn.");
         if (at == 3)
             queue_page(&a);
-        if (at == 4) {
-            if (pending()) {
-                message(&a, "Downloads", "Finish downloads before signing out.");
-                continue;
-            }
-            if (answer(&a, y2_confirm(a.p, "Forget account",
-                                      "Clear credentials on this player? Downloads stay.", "Forget")) ==
-                1) {
-                art_reset();
-                clear_history();
-                run(&a, forget, "Signing out");
-                at = 0;
-            }
-        }
+        if (at == 4 && sign_out(&a))
+            at = 0;
     }
     queue_stop();
     art_stop();

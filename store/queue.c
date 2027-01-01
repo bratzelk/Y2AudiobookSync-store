@@ -275,6 +275,18 @@ static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b
     y2_present(p);
 }
 
+static int queue_selection_locked(int at, int total) {
+    if (at < 0) {
+        at = 0;
+        for (int i = 0; i < total; i++)
+            if (jobs[i].state == ACTIVE)
+                at = i;
+    }
+    if (at >= total)
+        at = total ? total - 1 : 0;
+    return at;
+}
+
 // Target the job shown when the button was pressed. Never stop its successor.
 static void active_locked(Entry *active) {
     for (int i = 0; i < count; i++)
@@ -299,15 +311,8 @@ void queue_page(App *a) {
         Entry visible[3];
         pthread_mutex_lock(&lock);
         int total = count;
-        if (at < 0) {
-            at = 0;
-            for (int i = 0; i < total; i++)
-                if (jobs[i].state == ACTIVE)
-                    at = i;
-        }
+        at = queue_selection_locked(at, total);
         BookProgress b = latest;
-        if (at >= total)
-            at = total ? total - 1 : 0;
         Entry active = {0};
         active_locked(&active);
         int first = at > 2 ? at - 2 : 0;

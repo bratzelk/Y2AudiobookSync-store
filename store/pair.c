@@ -178,14 +178,20 @@ static void reply(Listener *l, const char *status, const char *body) {
         (void)mbedtls_ssl_close_notify(&l->ssl);
 }
 
+static bool valid_length(const char *value) {
+    return *value && strlen(value) <= 5 && !value[strspn(value, "0123456789")];
+}
+
 // One form per connection. Refuse ambiguous framing and foreign hosts.
 static int form_size(char *request, const char *host) {
     bool same = false, form = false;
     int length = -1;
     char *state;
     char *line = strtok_r(request, "\r\n", &state);
-    bool post = line && !strcmp(line, "POST / HTTP/1.1");
-    if (!post && (!line || strcmp(line, "GET / HTTP/1.1")))
+    if (!line)
+        return -1;
+    bool post = !strcmp(line, "POST / HTTP/1.1");
+    if (!post && strcmp(line, "GET / HTTP/1.1"))
         return -1;
     while ((line = strtok_r(NULL, "\r\n", &state))) {
         char *value = strchr(line, ':');
@@ -198,7 +204,7 @@ static int form_size(char *request, const char *host) {
                 return -1;
             same = true;
         } else if (!strcasecmp(line, "Content-Length")) {
-            if (length >= 0 || !*value || strlen(value) > 5 || value[strspn(value, "0123456789")])
+            if (length >= 0 || !valid_length(value))
                 return -1;
             length = (int)strtol(value, NULL, 10);
         } else if (!strcasecmp(line, "Transfer-Encoding"))
@@ -211,6 +217,17 @@ static int form_size(char *request, const char *host) {
     if (!post)
         return length <= 0 ? 0 : -1;
     return form && length > 0 && length <= 16384 ? length : -1;
+}
+
+static bool submit_form(Listener *l, char *body, int *attempts) {
+    if (!accept_form(&l->pair->input, body, l->pair->pin) ||
+        (l->pair->key_only && !l->pair->input.key)) {
+        (*attempts)--;
+        reply(l, "403 Forbidden", "Check your pairing code and details. Go back to retry.");
+        return false;
+    }
+    reply(l, "200 OK", "Received. Check your player for the sign-in result.");
+    return true;
 }
 
 static bool serve_request(Listener *l, const char *page, int *attempts, char *buffer) {
@@ -228,39 +245,32 @@ static bool serve_request(Listener *l, const char *page, int *attempts, char *bu
             return false;
         used += (size_t)n;
         buffer[used] = 0;
-        if (!body) {
-            char *end = strstr(buffer, "\r\n\r\n");
-            if (!end) {
-                if (used >= 8192)
-                    return false;
-                continue;
-            }
-            if (end - buffer > 8188)
+        if (body)
+            continue;
+        char *end = strstr(buffer, "\r\n\r\n");
+        if (!end) {
+            if (used >= 8192)
                 return false;
-            body = end + 4;
-            *end = 0;
-            length = form_size(buffer, l->pair->host);
-            if (length < 0) {
-                reply(l, "400 Bad Request", "Invalid request.");
-                return false;
-            }
-            if (!length) {
-                reply(l, "200 OK", page);
-                return false;
-            }
+            continue;
+        }
+        if (end - buffer > 8188)
+            return false;
+        body = end + 4;
+        *end = 0;
+        length = form_size(buffer, l->pair->host);
+        if (length < 0) {
+            reply(l, "400 Bad Request", "Invalid request.");
+            return false;
+        }
+        if (!length) {
+            reply(l, "200 OK", page);
+            return false;
         }
     }
     if (used != (size_t)(body - buffer) + (size_t)length || y2_ms() >= l->expires ||
         atomic_load(&l->pair->stop))
         return false;
-    if (!accept_form(&l->pair->input, body, l->pair->pin) ||
-        (l->pair->key_only && !l->pair->input.key)) {
-        (*attempts)--;
-        reply(l, "403 Forbidden", "Check your pairing code and details. Go back to retry.");
-        return false;
-    }
-    reply(l, "200 OK", "Received. Check your player for the sign-in result.");
-    return true;
+    return submit_form(l, body, attempts);
 }
 
 static const char *listen_for_phone(Listener *l, int server, struct sockaddr_in address,

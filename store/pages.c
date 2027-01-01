@@ -18,6 +18,18 @@ void clipped(int x, int y, int width, const char *text, uint32_t color, y2_size 
     y2_text_sized(p, x, y, cut, color, size);
 }
 
+static const char *row_note(State state, const char *note) {
+    if (state == SAVED)
+        note = "Downloaded";
+    if (state == ACTIVE)
+        note = "Downloading";
+    if (state == WAITING)
+        note = "Queued";
+    if (state == FAILED)
+        note = "Download failed";
+    return note;
+}
+
 static void draw_rows(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
                       int count, int last, int at) {
     y2_fill(p, 0, 0, 480, 360, y2_style.background);
@@ -32,21 +44,22 @@ static void draw_rows(y2_program *p, const char *title, const y2_item *rows, con
         if (i > 0 && i < last) {
             draw_cover(p, ids[i], 18, y + 9, 52);
             clipped(82, y + 2, 378, rows[i].label, ink, Y2_NORMAL, p);
-            State state = state_for(ids[i]);
-            const char *note = rows[i].note;
-            if (state == SAVED)
-                note = "Downloaded";
-            if (state == ACTIVE)
-                note = "Downloading";
-            if (state == WAITING)
-                note = "Queued";
-            if (state == FAILED)
-                note = "Download failed";
+            const char *note = row_note(state_for(ids[i]), rows[i].note);
             clipped(82, y + 37, 378, note, i == at ? ink : y2_style.dim, Y2_SMALL, p);
         } else
             clipped(18, y + 15, 430, rows[i].label, ink, Y2_NORMAL, p);
     }
     y2_present(p);
+}
+
+static int move_selection(y2_event e, int at, int count, int64_t *down) {
+    if (e.button == Y2_WHEEL_ON && at + 1 < count)
+        at++;
+    if (e.button == Y2_WHEEL_BACK && at > 0)
+        at--;
+    if (e.button == Y2_SELECT)
+        *down = y2_ms();
+    return at;
 }
 
 int book_rows(App *a, const char *title, const y2_item *rows, const char *const *ids, int count,
@@ -71,12 +84,7 @@ int book_rows(App *a, const char *title, const y2_item *rows, const char *const 
         if (e.kind == Y2_RELEASED && e.button == Y2_SELECT && down >= 0)
             return at;
         if (e.kind == Y2_PRESSED) {
-            if (e.button == Y2_WHEEL_ON && at + 1 < count)
-                at++;
-            if (e.button == Y2_WHEEL_BACK && at > 0)
-                at--;
-            if (e.button == Y2_SELECT)
-                down = y2_ms();
+            at = move_selection(e, at, count, &down);
             dirty = true;
         }
         if ((e.kind == Y2_PRESSED && e.button == Y2_PLAY) || (down >= 0 && y2_ms() - down >= 650)) {
@@ -89,6 +97,26 @@ int book_rows(App *a, const char *title, const y2_item *rows, const char *const 
     }
 }
 
+static void draw_details(App *a, State state, bool add) {
+    const char *action = state == ACTIVE    ? "Downloading"
+                         : state == SAVED   ? "Downloaded"
+                         : state == WAITING ? "Queued"
+                         : state == FAILED  ? "Retry download"
+                                            : "Add to queue";
+    y2_program *p = a->p;
+    y2_fill(p, 0, 0, 480, 360, y2_style.background);
+    draw_cover(p, a->book.id, 18, 20, 152);
+    clipped(186, 32, 274, a->book.title, y2_style.text, Y2_NORMAL, p);
+    clipped(186, 83, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
+    y2_text_sized(p, 186, 128, !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
+                  y2_style.accent, Y2_SMALL);
+    y2_fill(p, 10, add ? 250 : 192, 460, 52, y2_style.accent);
+    y2_text(p, 23, 198, "Back", add ? y2_style.text : y2_style.on_accent);
+    y2_text(p, 23, 256, action, add ? y2_style.on_accent : y2_style.text);
+    y2_text_sized(p, 20, 318, "Play: download queue", y2_style.dim, Y2_SMALL);
+    y2_present(p);
+}
+
 bool details(App *a) {
     y2_program *p = a->p;
     const char *id = a->book.id;
@@ -96,25 +124,8 @@ bool details(App *a) {
     while (!a->end) {
         State state = a->downloaded ? SAVED : state_for(id);
         bool allowed = state == ABSENT || state == FAILED;
-        const char *action = state == ACTIVE    ? "Downloading"
-                             : state == SAVED   ? "Downloaded"
-                             : state == WAITING ? "Queued"
-                             : state == FAILED  ? "Retry download"
-                                                : "Add to queue";
-        if (y2_lit(p)) {
-            y2_fill(p, 0, 0, 480, 360, y2_style.background);
-            draw_cover(p, id, 18, 20, 152);
-            clipped(186, 32, 274, a->book.title, y2_style.text, Y2_NORMAL, p);
-            clipped(186, 83, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
-            y2_text_sized(p, 186, 128,
-                          !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
-                          y2_style.accent, Y2_SMALL);
-            y2_fill(p, 10, add ? 250 : 192, 460, 52, y2_style.accent);
-            y2_text(p, 23, 198, "Back", add ? y2_style.text : y2_style.on_accent);
-            y2_text(p, 23, 256, action, add ? y2_style.on_accent : y2_style.text);
-            y2_text_sized(p, 20, 318, "Play: download queue", y2_style.dim, Y2_SMALL);
-            y2_present(p);
-        }
+        if (y2_lit(p))
+            draw_details(a, state, add);
         y2_event e = y2_wait(p, 250);
         if (e.kind == Y2_END)
             a->end = true;

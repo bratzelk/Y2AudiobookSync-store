@@ -223,18 +223,34 @@ void label(char *out, const char *text) {
     out[n] = 0;
 }
 
-bool allocate_parts(App *a, const y2_json *list) {
+y2_json *fetch_parts(App *a, PartSource source, const y2_json **items) {
+    char route[160];
+    snprintf(route, sizeof(route), "%s%s%s", source.prefix, a->book.id, source.suffix);
+    y2_json *response = api(a, route, NULL);
+    if (!response)
+        return NULL;
+    if (strcmp(y2_json_text(response, source.id_key), a->book.id)) {
+        a->error = source.mismatch;
+        y2_json_free(response);
+        return NULL;
+    }
+    const y2_json *list = y2_json_at(response, source.list_key);
     int n = 0;
     for (const y2_json *p = y2_json_first(list); p; p = y2_json_next(p))
         n++;
     if (!n) {
         a->error = "No downloadable audio.";
-        return false;
+        y2_json_free(response);
+        return NULL;
     }
     a->parts = calloc((size_t)n, sizeof(Part));
-    if (!a->parts)
+    if (!a->parts) {
         a->error = "Out of memory.";
-    return a->parts != NULL;
+        y2_json_free(response);
+        return NULL;
+    }
+    *items = list;
+    return response;
 }
 
 void list_libraries(App *a) {
