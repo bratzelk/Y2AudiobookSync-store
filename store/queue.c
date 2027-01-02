@@ -65,6 +65,7 @@ State state_for(const char *id) {
 }
 
 static void remove_at(int index) {
+    atomic_fetch_add(&job_version, 1);
     count--;
     memmove(jobs + index, jobs + index + 1, (size_t)(count - index) * sizeof(Entry));
 }
@@ -91,6 +92,7 @@ bool enqueue(const char *id, const char *title) {
             *job = (Entry){.state = WAITING};
             snprintf(job->id, sizeof(job->id), "%s", id);
             snprintf(job->title, sizeof(job->title), "%.191s", title);
+            atomic_fetch_add(&job_version, 1);
             pthread_cond_signal(&wake);
         }
     }
@@ -243,17 +245,17 @@ static void failure_text(const Entry *e, char *note, size_t capacity) {
 
 static void draw_queue(App *a, Entry *visible, int n, int cursor, BookProgress b) {
     y2_program *p = a->p;
-    y2_fill(p, 0, 0, y2_width(p), y2_height(p), y2_style.background);
-    y2_text(p, 18, 10, "Download queue", y2_style.text);
-    y2_text_sized(p, 320, 15, "Play: browse", y2_style.accent, Y2_SMALL);
-    if (!n)
-        y2_text(p, 18, 78, "No downloads yet", y2_style.dim);
+    heading(p, "Downloads", "Play: browse");
+    if (!n) {
+        panel(p, 98, 116, false);
+        y2_text(p, 28, 114, "No downloads yet", y2_style.text);
+        y2_text_sized(p, 28, 162, "Open a book and select Add to queue.", y2_style.dim, Y2_SMALL);
+    }
     int y = 56;
     for (int i = 0; i < n; i++) {
         Entry *e = visible + i;
         uint32_t ink = i == cursor ? y2_style.on_accent : y2_style.text;
-        if (i == cursor)
-            y2_fill(p, 8, y, 464, e->state == ACTIVE ? 126 : 70, y2_style.accent);
+        panel(p, y, e->state == ACTIVE ? 126 : 70, i == cursor);
         draw_cover(p, e->id, 18, y + 9, 52);
         clipped(82, y + 3, 378, e->title, ink, Y2_NORMAL, p);
         const char *status = "Saved";
@@ -304,24 +306,36 @@ static int queue_input(y2_event e, int at, int total, Entry selected) {
     return at;
 }
 
+static int visible_jobs(Entry *visible, int first, int total) {
+    int n = total - first > 3 ? 3 : total - first;
+    memcpy(visible, jobs + first, (size_t)n * sizeof(Entry));
+    return n;
+}
+
 void queue_page(App *a) {
     Entry back = {0};
-    int at = -1;
+    int at = -1, seen = -1, drawn = -1;
     for (;;) {
         Entry visible[3];
         pthread_mutex_lock(&lock);
+        int version = queue_version() + art_version();
         int total = count;
         at = queue_selection_locked(at, total);
         BookProgress b = latest;
         Entry active = {0};
         active_locked(&active);
         int first = at > 2 ? at - 2 : 0;
-        int n = total - first > 3 ? 3 : total - first;
-        memcpy(visible, jobs + first, (size_t)n * sizeof(Entry));
+        int n = visible_jobs(visible, first, total);
         pthread_mutex_unlock(&lock);
-        if (y2_lit(a->p))
+        bool dirty = active.state == ACTIVE || version != seen || at != drawn;
+        if (dirty && y2_lit(a->p)) {
             draw_queue(a, visible, n, at - first, b);
+            drawn = at;
+            seen = version;
+        }
         y2_event e = y2_wait(a->p, 250);
+        if (e.kind == Y2_REDRAW)
+            seen = -1;
         if (e.kind == Y2_END) {
             a->end = true;
             return;

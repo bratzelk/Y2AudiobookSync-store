@@ -102,6 +102,9 @@ int ranged_download(App *a, const char *url, const char *auth, const char *path,
 bool art_start(y2_program *p);
 void art_stop(void);
 void art_reset(void);
+// Fixed-point distance from the centre of the cover browser.
+enum { COVER_STEP = 256 };
+void flow_cover(y2_program *p, const char *id, int offset);
 bool draw_cover(y2_program *p, const char *id, int x, int y, int side);
 int art_version(void);
 void clipped(int x, int y, int width, const char *text, uint32_t color, y2_size size, y2_program *p);
@@ -127,3 +130,7 @@ void list_libraries(App *a);
 void list_books(App *a);
 void load_book(App *a);
 bool server_address(char *out, size_t capacity, const char *input);
+
+void panel(y2_program *p, int y, int height, bool focused);
+void heading(y2_program *p, const char *title, const char *note);
+int menu(y2_program *p, const char *title, const y2_item *items, int count, int at);

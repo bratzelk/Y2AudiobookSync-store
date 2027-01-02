@@ -230,7 +230,44 @@ static bool submit_form(Listener *l, char *body, int *attempts) {
     return true;
 }
 
+// Some scanners open the displayed IP and port over HTTP. Never serve the form there.
+static void redirect_get(Listener *l, char *buffer) {
+    size_t used = 0;
+    while (used < 8192) {
+        int n = read_bytes(l, (unsigned char *)buffer + used, 8192 - used);
+        if (n <= 0 || memchr(buffer + used, 0, (size_t)n))
+            return;
+        used += (size_t)n;
+        buffer[used] = 0;
+        char *end = strstr(buffer, "\r\n\r\n");
+        if (!end)
+            continue;
+        if (end + 4 != buffer + used || form_size(buffer, l->pair->host) != 0)
+            return;
+        char response[192];
+        snprintf(response, sizeof(response),
+                 "HTTP/1.1 302 Found\r\nLocation: https://%s/\r\nCache-Control: no-store\r\n"
+                 "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                 l->pair->host);
+        size_t sent = 0;
+        while (sent < strlen(response)) {
+            n = send_bytes(l, (const unsigned char *)response + sent, strlen(response) - sent);
+            if (n <= 0)
+                return;
+            sent += (size_t)n;
+        }
+        return;
+    }
+}
+
 static bool serve_request(Listener *l, const char *page, int *attempts, char *buffer) {
+    char first;
+    if (!available(l, POLLIN) || recv(l->fd, &first, 1, MSG_PEEK) != 1)
+        return false;
+    if (first == 'G') {
+        redirect_get(l, buffer);
+        return false;
+    }
     if (mbedtls_ssl_session_reset(&l->ssl))
         return false;
     mbedtls_ssl_set_bio(&l->ssl, l, send_bytes, read_bytes, NULL);

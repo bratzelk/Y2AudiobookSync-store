@@ -140,10 +140,7 @@ int art_version(void) {
     return atomic_load(&revision);
 }
 
-bool draw_cover(y2_program *p, const char *id, int x, int y, int side) {
-    if (!valid_id(id))
-        return false;
-    pthread_mutex_lock(&lock);
+static Cover *lookup(const char *id) {
     int i = 0;
     while (i < SLOTS && strcmp(cache[i].id, id))
         i++;
@@ -155,7 +152,55 @@ bool draw_cover(y2_program *p, const char *id, int x, int y, int side) {
         cache[i].wanted = true;
         pthread_cond_signal(&wake);
     }
-    const uint32_t *pixels = side == 52 ? cache[i].small : cache[i].large;
+    return &cache[i];
+}
+
+static void placeholder_strip(y2_program *p, int x, int top, int height, int source) {
+    y2_fill(p, x, top, 1, height, 0x26374f);
+    if (source >= 38 && source < 114 && abs(source - 76) > 1)
+        y2_fill(p, x, top + height / 4, 1, height / 2, source < 76 ? 0xf5c47c : 0xffe1aa);
+}
+
+// Interpolate from a front-facing square to a narrow, receding side cover.
+void flow_cover(y2_program *p, const char *id, int offset) {
+    if (offset <= -3 * COVER_STEP || offset >= 3 * COVER_STEP || !valid_id(id))
+        return;
+    int distance = abs(offset);
+    int turn = distance < COVER_STEP ? distance : COVER_STEP;
+    int depth = distance - turn;
+    int left = -76 + (160 * turn + 76 * depth) / COVER_STEP;
+    int width = 152 - 80 * turn / COVER_STEP;
+    int near = 152 - (14 * turn + 26 * depth) / COVER_STEP;
+    pthread_mutex_lock(&lock);
+    const uint32_t *pixels = lookup(id)->large;
+    uint32_t strip[152];
+    for (int i = 0; i < width && left + i < 240; i++) {
+        int x = offset < 0 ? 239 - left - i : 240 + left + i;
+        int slope = 72 * i * turn / (width * COVER_STEP);
+        int height = near - slope / 2;
+        if (height <= 0 || height > 152)
+            break;
+        int top = 130 - height / 2;
+        int source = (offset < 0 ? width - 1 - i : i) * 152 / width;
+        if (pixels) {
+            int step = (152 << 16) / height;
+            for (int j = 0; j < height; j++)
+                strip[j] = pixels[((j * step) >> 16) * 152 + source];
+            y2_image(p, x, top, 1, height, strip);
+        } else
+            placeholder_strip(p, x, top, height, source);
+        int shade = (36 * turn + 62 * depth) / COVER_STEP + slope;
+        y2_shade(p, x, top, 1, height, (uint32_t)shade << 24);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+bool draw_cover(y2_program *p, const char *id, int x, int y, int side) {
+    if (!valid_id(id))
+        return false;
+    pthread_mutex_lock(&lock);
+    Cover *cover = lookup(id);
+    const uint32_t *pixels = side == 52 ? cover->small : cover->large;
     bool found = pixels != NULL;
     if (found)
         y2_image(p, x, y, side, side, pixels);

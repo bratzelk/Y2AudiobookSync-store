@@ -79,17 +79,22 @@ static void choose(App *a) {
         if (!strcmp(s->id, a->account.storage))
             start = i;
     }
-    int at = answer(a, y2_menu(a->p, "Save books to", items, a->count, start));
+    int at = answer(a, menu(a->p, "Save books to", items, a->count, start));
     if (at < 0)
         return;
     if (a->places[at].problem) {
         message(a, "Storage", a->places[at].problem);
         return;
     }
-    if (strcmp(a->account.storage, a->places[at].id))
-        clear_history();
+    if (!strcmp(a->account.storage, a->places[at].id))
+        return;
+    char previous[sizeof(a->account.storage)];
+    memcpy(previous, a->account.storage, sizeof(previous));
     snprintf(a->account.storage, sizeof(a->account.storage), "%s", a->places[at].id);
-    run(a, persist, "Saving choice");
+    if (run(a, persist, "Saving choice"))
+        clear_history();
+    else
+        memcpy(a->account.storage, previous, sizeof(previous));
 }
 
 static bool credentials(App *a, Credentials *c) {
@@ -98,7 +103,7 @@ static bool credentials(App *a, Credentials *c) {
     if (!service(a))
         return false;
     int first = service(a)->login ? 0 : 1;
-    int method = answer(a, y2_menu(a->p, service(a)->name, methods + first, 3 - first, 0));
+    int method = answer(a, menu(a->p, service(a)->name, methods + first, 3 - first, 0));
     if (method < 0)
         return false;
     method += first;
@@ -120,7 +125,7 @@ static void connect_server(App *a) {
     const Service *choices[] = {&audiobookshelf, &bookorbit};
     const y2_item services[] = {{choices[0]->name, "Password or API key"},
                                 {choices[1]->name, "API key"}};
-    int at = answer(a, y2_menu(a->p, "Choose service", services, 2, 0));
+    int at = answer(a, menu(a->p, "Choose service", services, 2, 0));
     if (at < 0)
         return;
     snprintf(a->account.service, sizeof(a->account.service), "%s", choices[at]->id);
@@ -154,18 +159,17 @@ clear:
     explicit_bzero(&c, sizeof(c));
 }
 
+static void inspect_book(App *a) {
+    load_book(a);
+    if (!a->error && !atomic_load(&a->cancel) && !pending() && state_for(a->book.id) == ABSENT)
+        check_book(a);
+}
+
 static void book(App *a, const Book *selected) {
     a->book = *selected;
-    if (!run(a, load_book, "Loading book"))
-        goto done;
-    if (!*a->account.storage)
-        choose(a);
     a->downloaded = false;
-    if (*a->account.storage && !a->end && !pending() && state_for(selected->id) == ABSENT)
-        run(a, check_book, "Checking downloads");
-    if (*a->account.storage && !a->end && details(a) && !enqueue(selected->id, a->book.title))
+    if (run(a, inspect_book, "Loading book") && details(a) && !enqueue(selected->id, a->book.title))
         message(a, "Queue", "Already queued or queue full.");
-done:
     free(a->parts);
     a->parts = NULL;
 }
@@ -189,7 +193,7 @@ static bool browse_page(App *a, Books *list, const char *title, char *query, siz
         rows[count++].label = "Previous page";
     if (last == 1)
         message(a, "Books", "No books found.");
-    int at = 0;
+    int at = last > 1 ? 1 : 0;
     while (!a->end) {
         at = answer(a, book_rows(a, title, rows, ids, count, last, at));
         if (at < 0)
@@ -249,7 +253,7 @@ static void browse(App *a) {
     if (!count)
         message(a, "Libraries", "No book libraries available.");
     while (count && !a->end) {
-        at = answer(a, y2_menu(a->p, "Book libraries", rows, count, at));
+        at = answer(a, menu(a->p, "Book libraries", rows, count, at));
         if (at < 0)
             break;
         books(a, list->items[at].id, rows[at].label);
@@ -258,15 +262,14 @@ static void browse(App *a) {
 }
 
 static int home_menu(App *a, bool known, int at) {
-    const char *target = !*a->account.storage                ? "Choose"
-                         : !strcmp(a->account.storage, "sd") ? "SD card"
-                                                             : "Internal";
-    y2_item rows[] = {{known ? "Browse libraries" : "Sign in", known ? service(a)->name : NULL},
+    const char *target = !strcmp(a->account.storage, "sd") ? "SD card" : "Internal";
+    y2_item rows[] = {{known ? "Browse libraries" : "Sign in",
+                       known ? service(a)->name : "Connect your audiobook server"},
                       {"Save books to", target},
-                      {"Offline listening", NULL},
+                      {"Offline listening", known ? NULL : "How to listen in Reborn"},
                       {"Download queue", pending() ? "Active" : NULL},
                       {"Forget account", NULL}};
-    return answer(a, y2_menu(a->p, "Audiobook Sync", rows, known ? 5 : 3, at));
+    return answer(a, menu(a->p, "Audiobook Sync", rows, known ? 5 : 3, at));
 }
 
 static bool sign_out(App *a) {

@@ -30,25 +30,79 @@ static const char *row_note(State state, const char *note) {
     return note;
 }
 
-static void draw_rows(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
-                      int count, int last, int at) {
-    y2_fill(p, 0, 0, 480, 360, y2_style.background);
-    clipped(16, 8, 305, title, y2_style.text, Y2_NORMAL, p);
-    y2_text_sized(p, 336, 15, "Play: queue", y2_style.accent, Y2_SMALL);
-    int first = at > 3 ? at - 3 : 0;
-    for (int i = first; i < count && i < first + 4; i++) {
-        int y = 54 + (i - first) * 75;
-        uint32_t ink = i == at ? y2_style.on_accent : y2_style.text;
-        if (i == at)
-            y2_fill(p, 8, y, 464, 70, y2_style.accent);
-        if (i > 0 && i < last) {
-            draw_cover(p, ids[i], 18, y + 9, 52);
-            clipped(82, y + 2, 378, rows[i].label, ink, Y2_NORMAL, p);
-            const char *note = row_note(state_for(ids[i]), rows[i].note);
-            clipped(82, y + 37, 378, note, i == at ? ink : y2_style.dim, Y2_SMALL, p);
-        } else
-            clipped(18, y + 15, 430, rows[i].label, ink, Y2_NORMAL, p);
+static void centered(y2_program *p, int y, const char *label, uint32_t color, y2_size size) {
+    int width = y2_text_width(label, size);
+    clipped(width > 448 ? 16 : (480 - width) / 2, y, 448, label, color, size, p);
+}
+
+typedef struct {
+    int from, target, seen;
+    int64_t start, next;
+} Glide;
+
+static int position_at(const Glide *g, int64_t now) {
+    int64_t remaining = 150 - (now - g->start);
+    if (remaining <= 0 || g->from == g->target)
+        return g->target;
+    return g->target + (int)((g->from - g->target) * remaining * remaining / (150 * 150));
+}
+
+static void retarget(Glide *g, int before, int at, int last) {
+    int64_t now = y2_ms();
+    int from = position_at(g, now);
+    int target = at * COVER_STEP;
+    // Skip non-book actions and bound visual lag during rapid scrolling.
+    if (!before || !at || before >= last || at >= last)
+        from = target;
+    else if (from < target - 2 * COVER_STEP)
+        from = target - 2 * COVER_STEP;
+    else if (from > target + 2 * COVER_STEP)
+        from = target + 2 * COVER_STEP;
+    g->from = from;
+    g->target = target;
+    g->start = now;
+    g->seen = -1;
+}
+
+static void draw_flow(y2_program *p, const char *const *ids, int last, int pos) {
+    int mid = (pos + COVER_STEP / 2) / COVER_STEP;
+    if (pos == mid * COVER_STEP) {
+        y2_fill(p, 162, 52, 156, 156, y2_style.accent);
+        draw_cover(p, ids[mid], 164, 54, 152);
+    } else
+        flow_cover(p, ids[mid], mid * COVER_STEP - pos);
+    for (int d = 1; d <= 3; d++) {
+        if (mid > d)
+            flow_cover(p, ids[mid - d], (mid - d) * COVER_STEP - pos);
+        if (mid + d < last)
+            flow_cover(p, ids[mid + d], (mid + d) * COVER_STEP - pos);
     }
+}
+
+static void draw_rows(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
+                      int count, int last, int at, int pos) {
+    char position[32];
+    snprintf(position, sizeof(position), "%d / %d", at, last - 1);
+    bool book = at > 0 && at < last;
+    heading(p, title, book ? position : NULL);
+    if (book) {
+        draw_flow(p, ids, last, pos);
+        centered(p, 218, rows[at].label, y2_style.text, Y2_NORMAL);
+        centered(p, 260, row_note(state_for(ids[at]), rows[at].note), y2_style.dim, Y2_SMALL);
+    } else {
+        panel(p, 94, 72, true);
+        centered(p, 110, rows[at].label, y2_style.on_accent, Y2_NORMAL);
+        y2_present(p);
+        return;
+    }
+    y2_fill(p, 18, 302, 444, 1, 0x314359);
+    char hint[56] = "Select: details";
+    if (at == 1)
+        snprintf(hint, sizeof(hint), "Wheel back: %s", rows[0].label);
+    else if (at + 1 == last && last < count)
+        snprintf(hint, sizeof(hint), "Wheel on: %s", rows[last].label);
+    y2_text_sized(p, 18, 316, hint, y2_style.accent, Y2_SMALL);
+    y2_text_sized(p, 316, 316, "Play: queue", y2_style.dim, Y2_SMALL);
     y2_present(p);
 }
 
@@ -57,90 +111,121 @@ static int move_selection(y2_event e, int at, int count, int64_t *down) {
         at++;
     if (e.button == Y2_WHEEL_BACK && at > 0)
         at--;
+    if (e.button == Y2_PREVIOUS)
+        at = at > 5 ? at - 5 : 0;
+    if (e.button == Y2_NEXT)
+        at = at + 5 < count ? at + 5 : count - 1;
     if (e.button == Y2_SELECT)
         *down = y2_ms();
     return at;
 }
 
+// Let input interrupt every frame. Skip missed deadlines instead of replaying frames.
+static int render_browser(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
+                          int count, int last, int at, Glide *g) {
+    if (!y2_lit(p))
+        return 100;
+    int64_t now = y2_ms();
+    int version = art_version() + queue_version();
+    if (g->from == g->target && g->seen == version)
+        return 100;
+    if (now >= g->next) {
+        int pos = position_at(g, now);
+        draw_rows(p, title, rows, ids, count, last, at, pos);
+        g->seen = version;
+        g->next = now + 17;
+        if (pos == g->target) {
+            g->from = pos;
+            return 100;
+        }
+    }
+    int64_t wait = g->next - y2_ms();
+    return wait > 0 ? (int)wait : 0;
+}
+
 int book_rows(App *a, const char *title, const y2_item *rows, const char *const *ids, int count,
               int last, int at) {
-    bool dirty = true;
-    int seen = -1;
+    Glide glide = {.from = at * COVER_STEP, .target = at * COVER_STEP, .seen = -1};
     int64_t down = -1;
     for (;;) {
-        int version = art_version() + queue_version();
-        if ((dirty || seen != version) && y2_lit(a->p)) {
-            draw_rows(a->p, title, rows, ids, count, last, at);
-            dirty = false;
-            seen = version;
-        }
-        y2_event e = y2_wait(a->p, 100);
+        int delay = render_browser(a->p, title, rows, ids, count, last, at, &glide);
+        y2_event e = y2_wait(a->p, delay);
         if (e.kind == Y2_END)
             return Y2_MUST_END;
         if (e.kind == Y2_REDRAW)
-            dirty = true;
+            glide.seen = -1;
         if (e.kind == Y2_RELEASED && e.button == Y2_BACK)
             return Y2_WENT_BACK;
         if (e.kind == Y2_RELEASED && e.button == Y2_SELECT && down >= 0)
             return at;
         if (e.kind == Y2_PRESSED) {
+            int before = at;
             at = move_selection(e, at, count, &down);
-            dirty = true;
+            if (at != before)
+                retarget(&glide, before, at, last);
         }
         if ((e.kind == Y2_PRESSED && e.button == Y2_PLAY) || (down >= 0 && y2_ms() - down >= 650)) {
             queue_page(a);
             if (a->end)
                 return Y2_MUST_END;
             down = -1;
-            dirty = true;
+            glide.seen = -1;
         }
     }
 }
 
-static void draw_details(App *a, State state, bool add) {
-    const char *action = state == ACTIVE    ? "Downloading"
-                         : state == SAVED   ? "Downloaded"
-                         : state == WAITING ? "Queued"
-                         : state == FAILED  ? "Retry download"
-                                            : "Add to queue";
+static void draw_details(App *a, State state, bool allowed) {
     y2_program *p = a->p;
-    y2_fill(p, 0, 0, 480, 360, y2_style.background);
-    draw_cover(p, a->book.id, 18, 20, 152);
-    clipped(186, 32, 274, a->book.title, y2_style.text, Y2_NORMAL, p);
-    clipped(186, 83, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
-    y2_text_sized(p, 186, 128, !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
+    char parts[40];
+    snprintf(parts, sizeof(parts), "%d audio %s", a->length, a->length == 1 ? "file" : "files");
+    heading(p, "Book details", parts);
+    draw_cover(p, a->book.id, 18, 66, 152);
+    const char *title = a->book.title;
+    size_t split = y2_text_fit(title, 274, Y2_NORMAL);
+    if (split && split < strlen(title)) {
+        char line[sizeof(a->book.title)];
+        memcpy(line, title, split);
+        line[split] = 0;
+        y2_text(p, 186, 60, line, y2_style.text);
+        title += split;
+    }
+    clipped(186, 95, 274, title, y2_style.text, Y2_NORMAL, p);
+    clipped(186, 137, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
+    y2_text_sized(p, 186, 181, !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
                   y2_style.accent, Y2_SMALL);
-    y2_fill(p, 10, add ? 250 : 192, 460, 52, y2_style.accent);
-    y2_text(p, 23, 198, "Back", add ? y2_style.text : y2_style.on_accent);
-    y2_text(p, 23, 256, action, add ? y2_style.on_accent : y2_style.text);
-    y2_text_sized(p, 20, 318, "Play: download queue", y2_style.dim, Y2_SMALL);
+    panel(p, 240, 60, true);
+    const char *action = state == FAILED ? "Retry download" : "Add to queue";
+    centered(p, 251, allowed ? action : row_note(state, ""), y2_style.on_accent, Y2_NORMAL);
+    centered(p, 316, "Back: browse    ·    Play: queue", y2_style.dim, Y2_SMALL);
     y2_present(p);
 }
 
 bool details(App *a) {
     y2_program *p = a->p;
-    const char *id = a->book.id;
-    bool add = false;
+    int seen = -1;
     while (!a->end) {
-        State state = a->downloaded ? SAVED : state_for(id);
+        int version = art_version() + queue_version();
+        State state = a->downloaded ? SAVED : state_for(a->book.id);
         bool allowed = state == ABSENT || state == FAILED;
-        if (y2_lit(p))
-            draw_details(a, state, add);
+        if (seen != version && y2_lit(p)) {
+            draw_details(a, state, allowed);
+            seen = version;
+        }
         y2_event e = y2_wait(p, 250);
         if (e.kind == Y2_END)
             a->end = true;
+        if (e.kind == Y2_REDRAW)
+            seen = -1;
         if (e.kind == Y2_RELEASED && e.button == Y2_BACK)
             return false;
         if (e.kind != Y2_PRESSED)
             continue;
-        if (e.button == Y2_WHEEL_ON)
-            add = true;
-        if (e.button == Y2_WHEEL_BACK)
-            add = false;
-        if (e.button == Y2_PLAY || (e.button == Y2_SELECT && add && !allowed))
+        if (e.button == Y2_SELECT && allowed)
+            return true;
+        if (e.button == Y2_PLAY || e.button == Y2_SELECT) {
             queue_page(a);
-        else if (e.button == Y2_SELECT)
-            return add;
+            seen = -1;
+        }
     }
     return false;
 }

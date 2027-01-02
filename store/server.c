@@ -98,6 +98,8 @@ void restore(App *a) {
     if (bytes)
         explicit_bzero(bytes, size);
     free(bytes);
+    if (!*a->account.storage)
+        memcpy(a->account.storage, "internal", sizeof("internal"));
     session = a->account;
 }
 
@@ -129,6 +131,7 @@ void forget(App *a) {
     if (a->error)
         a->account = old;
     else {
+        memcpy(a->account.storage, "internal", sizeof("internal"));
         discard_resume(a->p);
         if (*old.refresh && provider && provider->logout)
             provider->logout(a, &old);
