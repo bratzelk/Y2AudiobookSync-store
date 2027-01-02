@@ -76,6 +76,19 @@ static void metadata(Book *b, const y2_json *item) {
     if (!*author)
         author = y2_json_text(y2_json_first(y2_json_at(item, "media.metadata.authors")), "name");
     label(b->author, author);
+    const char *voice = y2_json_text(item, "media.metadata.narratorName");
+    if (!*voice)
+        voice = y2_json_text(y2_json_first(y2_json_at(item, "media.metadata.narrators")), NULL);
+    if (*voice)
+        label(b->narrator, voice);
+    int64_t seconds = y2_json_number(item, "media.duration");
+    if (seconds > 0 && seconds <= INT32_MAX) {
+        int minutes = (int)((seconds + 59) / 60);
+        if (minutes >= 60)
+            snprintf(b->duration, sizeof(b->duration), "%dh %02dm", minutes / 60, minutes % 60);
+        else
+            snprintf(b->duration, sizeof(b->duration), "%d min", minutes);
+    }
 }
 
 static void books(App *a) {
@@ -117,6 +130,8 @@ static void parts(App *a) {
     if (!r)
         return;
     metadata(&a->book, r);
+    if (a->summary)
+        read_summary(a->summary, y2_json_at(r, "media.metadata"));
     for (const y2_json *f = y2_json_first(list); f; f = y2_json_next(f)) {
         if (y2_json_number(f, "exclude"))
             continue;

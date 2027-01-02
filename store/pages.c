@@ -64,31 +64,43 @@ static void retarget(Glide *g, int before, int at, int last) {
     g->seen = -1;
 }
 
-static void draw_flow(y2_program *p, const char *const *ids, int last, int pos) {
+static void draw_flow(y2_program *p, const Book *const *entries, int last, int pos) {
     int mid = (pos + COVER_STEP / 2) / COVER_STEP;
     if (pos == mid * COVER_STEP) {
         y2_fill(p, 162, 52, 156, 156, y2_style.accent);
-        draw_cover(p, ids[mid], 164, 54, 152);
+        draw_cover(p, entries[mid]->id, 164, 54, 152);
     } else
-        flow_cover(p, ids[mid], mid * COVER_STEP - pos);
+        flow_cover(p, entries[mid]->id, mid * COVER_STEP - pos);
     for (int d = 1; d <= 3; d++) {
         if (mid > d)
-            flow_cover(p, ids[mid - d], (mid - d) * COVER_STEP - pos);
+            flow_cover(p, entries[mid - d]->id, (mid - d) * COVER_STEP - pos);
         if (mid + d < last)
-            flow_cover(p, ids[mid + d], (mid + d) * COVER_STEP - pos);
+            flow_cover(p, entries[mid + d]->id, (mid + d) * COVER_STEP - pos);
     }
 }
 
-static void draw_rows(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
+static void flow_caption(y2_program *p, const Book *book) {
+    char byline[224], voice[216] = "";
+    snprintf(byline, sizeof(byline), "%s%s%s", book->author,
+             *book->author && *book->duration ? "  ·  " : "", book->duration);
+    if (*book->narrator)
+        snprintf(voice, sizeof(voice), "Read by %s", book->narrator);
+    State state = state_for(book->id);
+    const char *note = row_note(state, voice);
+    centered(p, *note ? 211 : 218, book->title, y2_style.text, Y2_NORMAL);
+    centered(p, *note ? 247 : 260, byline, y2_style.dim, Y2_SMALL);
+    centered(p, 274, note, state == ABSENT ? y2_style.dim : y2_style.accent, Y2_SMALL);
+}
+
+static void draw_rows(y2_program *p, const char *title, const y2_item *rows, const Book *const *entries,
                       int count, int last, int at, int pos) {
     char position[32];
     snprintf(position, sizeof(position), "%d / %d", at, last - 1);
     bool book = at > 0 && at < last;
     heading(p, title, book ? position : NULL);
     if (book) {
-        draw_flow(p, ids, last, pos);
-        centered(p, 218, rows[at].label, y2_style.text, Y2_NORMAL);
-        centered(p, 260, row_note(state_for(ids[at]), rows[at].note), y2_style.dim, Y2_SMALL);
+        draw_flow(p, entries, last, pos);
+        flow_caption(p, entries[at]);
     } else {
         panel(p, 94, 72, true);
         centered(p, 110, rows[at].label, y2_style.on_accent, Y2_NORMAL);
@@ -121,8 +133,8 @@ static int move_selection(y2_event e, int at, int count, int64_t *down) {
 }
 
 // Let input interrupt every frame. Skip missed deadlines instead of replaying frames.
-static int render_browser(y2_program *p, const char *title, const y2_item *rows, const char *const *ids,
-                          int count, int last, int at, Glide *g) {
+static int render_browser(y2_program *p, const char *title, const y2_item *rows,
+                          const Book *const *entries, int count, int last, int at, Glide *g) {
     if (!y2_lit(p))
         return 100;
     int64_t now = y2_ms();
@@ -131,7 +143,7 @@ static int render_browser(y2_program *p, const char *title, const y2_item *rows,
         return 100;
     if (now >= g->next) {
         int pos = position_at(g, now);
-        draw_rows(p, title, rows, ids, count, last, at, pos);
+        draw_rows(p, title, rows, entries, count, last, at, pos);
         g->seen = version;
         g->next = now + 17;
         if (pos == g->target) {
@@ -143,12 +155,12 @@ static int render_browser(y2_program *p, const char *title, const y2_item *rows,
     return wait > 0 ? (int)wait : 0;
 }
 
-int book_rows(App *a, const char *title, const y2_item *rows, const char *const *ids, int count,
+int book_rows(App *a, const char *title, const y2_item *rows, const Book *const *entries, int count,
               int last, int at) {
     Glide glide = {.from = at * COVER_STEP, .target = at * COVER_STEP, .seen = -1};
     int64_t down = -1;
     for (;;) {
-        int delay = render_browser(a->p, title, rows, ids, count, last, at, &glide);
+        int delay = render_browser(a->p, title, rows, entries, count, last, at, &glide);
         y2_event e = y2_wait(a->p, delay);
         if (e.kind == Y2_END)
             return Y2_MUST_END;
@@ -174,41 +186,153 @@ int book_rows(App *a, const char *title, const y2_item *rows, const char *const 
     }
 }
 
-static void draw_details(App *a, State state, bool allowed) {
-    y2_program *p = a->p;
-    char parts[40];
-    snprintf(parts, sizeof(parts), "%d audio %s", a->length, a->length == 1 ? "file" : "files");
-    heading(p, "Book details", parts);
-    draw_cover(p, a->book.id, 18, 66, 152);
-    const char *title = a->book.title;
+static void book_title(y2_program *p, const char *title) {
     size_t split = y2_text_fit(title, 274, Y2_NORMAL);
     if (split && split < strlen(title)) {
-        char line[sizeof(a->book.title)];
+        size_t word = split;
+        while (word && title[word] != ' ')
+            word--;
+        if (word)
+            split = word;
+        char line[sizeof(((Book *)0)->title)];
         memcpy(line, title, split);
         line[split] = 0;
-        y2_text(p, 186, 60, line, y2_style.text);
+        y2_text(p, 186, 53, line, y2_style.text);
         title += split;
+        if (*title == ' ')
+            title++;
     }
-    clipped(186, 95, 274, title, y2_style.text, Y2_NORMAL, p);
-    clipped(186, 137, 274, a->book.author, y2_style.dim, Y2_SMALL, p);
-    y2_text_sized(p, 186, 181, !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage",
-                  y2_style.accent, Y2_SMALL);
-    panel(p, 240, 60, true);
+    clipped(186, 87, 274, title, y2_style.text, Y2_NORMAL, p);
+}
+
+static void audio_info(App *a) {
+    const char *format = a->parts[0].ext;
+    int64_t bytes = 0;
+    bool known = true;
+    for (int i = 0; i < a->length; i++) {
+        if (strcmp(format, a->parts[i].ext))
+            format = "Mixed";
+        int64_t length = a->parts[i].size;
+        if (length <= 0 || length > INT64_MAX - bytes)
+            known = false;
+        else
+            bytes += length;
+    }
+    char size[48] = "";
+    if (known) {
+        char amount[32];
+        y2_size_text(bytes, amount, sizeof(amount));
+        snprintf(size, sizeof(size), "  ·  %s", amount);
+    }
+    char info[112];
+    snprintf(info, sizeof(info), "%s%s%s%s", a->book.duration, *a->book.duration ? "  ·  " : "", format,
+             size);
+    clipped(186, 187, 278, info, y2_style.accent, Y2_SMALL, a->p);
+}
+
+enum { VISIBLE_LINES = 6 };
+
+static void wrap_text(Summary *summary, const char *text) {
+    const char *at = text;
+    while (*at) {
+        summary->starts[summary->lines++] = (uint16_t)(at - text);
+        at += y2_text_fit(at, 428, Y2_SMALL);
+        while (*at == ' ' || *at == '\n')
+            at++;
+    }
+}
+
+static int prepare_summary(Summary *summary) {
+    if (!summary)
+        return 0;
+    wrap_text(summary, summary->series);
+    summary->series_lines = summary->lines;
+    if (!*summary->text && summary->lines <= 1)
+        return 0;
+    wrap_text(summary, summary->text);
+    return summary->lines > VISIBLE_LINES ? summary->lines - VISIBLE_LINES + 1 : 1;
+}
+
+static void draw_summary(y2_program *p, Summary *summary, int last) {
+    for (int i = 0; i < VISIBLE_LINES; i++) {
+        int line = summary->top - 1 + i;
+        if (line >= summary->lines)
+            break;
+        bool series = line < summary->series_lines;
+        char *start = (series ? summary->series : summary->text) + summary->starts[line];
+        size_t n = y2_text_fit(start, 428, Y2_SMALL);
+        char saved = start[n];
+        start[n] = 0;
+        y2_text_sized(p, 18, 59 + 31 * i, start, series ? y2_style.accent : y2_style.text, Y2_SMALL);
+        start[n] = saved;
+    }
+    if (last > 1) {
+        int height = 180 * VISIBLE_LINES / summary->lines;
+        if (height < 12)
+            height = 12;
+        int y = 60 + (180 - height) * (summary->top - 1) / (last - 1);
+        y2_fill(p, 459, 60, 4, 180, 0x334760);
+        y2_fill(p, 459, y, 4, height, y2_style.accent);
+    }
+}
+
+static void overview(App *a) {
+    y2_program *p = a->p;
+    draw_cover(p, a->book.id, 18, 66, 152);
+    book_title(p, a->book.title);
+    clipped(186, 125, 274, a->book.author, y2_style.text, Y2_SMALL, p);
+    if (*a->book.narrator) {
+        char voice[216];
+        snprintf(voice, sizeof(voice), "Read by %s", a->book.narrator);
+        clipped(186, 155, 274, voice, y2_style.dim, Y2_SMALL, p);
+    }
+    audio_info(a);
+    if (a->summary && *a->summary->series)
+        centered(p, 220, a->summary->series, y2_style.accent, Y2_SMALL);
+}
+
+static void draw_details(App *a, State state, bool allowed, int last) {
+    y2_program *p = a->p;
+    char parts[64];
+    snprintf(parts, sizeof(parts), "%d %s  ·  %s", a->length, a->length == 1 ? "file" : "files",
+             !strcmp(a->account.storage, "sd") ? "SD card" : "Internal storage");
+    bool reading = last && a->summary->top;
+    heading(p, reading ? "Description" : "Book details", parts);
+    if (reading)
+        draw_summary(p, a->summary, last);
+    else
+        overview(a);
+    panel(p, 253, 54, true);
     const char *action = state == FAILED ? "Retry download" : "Add to queue";
-    centered(p, 251, allowed ? action : row_note(state, ""), y2_style.on_accent, Y2_NORMAL);
-    centered(p, 316, "Back: browse    ·    Play: queue", y2_style.dim, Y2_SMALL);
+    centered(p, 261, allowed ? action : row_note(state, ""), y2_style.on_accent, Y2_NORMAL);
+    const char *hint = "Back: browse    ·    Play: queue";
+    if (last)
+        hint = reading ? "Wheel: scroll  ·  Back: browse  ·  Play: queue"
+                       : "Wheel: more  ·  Back: browse  ·  Play: queue";
+    centered(p, 318, hint, y2_style.dim, Y2_SMALL);
     y2_present(p);
+}
+
+static bool scroll_summary(Summary *summary, y2_event e, int last) {
+    if (!last || (e.button != Y2_WHEEL_ON && e.button != Y2_WHEEL_BACK))
+        return false;
+    int next = summary->top + (e.button == Y2_WHEEL_ON ? 1 : -1);
+    if (next < 0 || next > last)
+        return false;
+    summary->top = next;
+    return true;
 }
 
 bool details(App *a) {
     y2_program *p = a->p;
     int seen = -1;
+    int last = prepare_summary(a->summary);
     while (!a->end) {
         int version = art_version() + queue_version();
         State state = a->downloaded ? SAVED : state_for(a->book.id);
         bool allowed = state == ABSENT || state == FAILED;
         if (seen != version && y2_lit(p)) {
-            draw_details(a, state, allowed);
+            draw_details(a, state, allowed, last);
             seen = version;
         }
         y2_event e = y2_wait(p, 250);
@@ -220,6 +344,8 @@ bool details(App *a) {
             return false;
         if (e.kind != Y2_PRESSED)
             continue;
+        if (scroll_summary(a->summary, e, last))
+            seen = -1;
         if (e.button == Y2_SELECT && allowed)
             return true;
         if (e.button == Y2_PLAY || e.button == Y2_SELECT) {

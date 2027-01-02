@@ -16,7 +16,7 @@ typedef struct {
 void publish_progress(BookProgress value);
 
 typedef struct {
-    char id[101], title[192], author[192];
+    char id[101], title[192], author[192], narrator[192], duration[24];
 } Book;
 typedef struct {
     char id[101], name[192];
@@ -37,7 +37,14 @@ typedef struct {
     bool more;
 } Books;
 typedef struct {
+    char series[416], text[32768];
+    uint16_t starts[32768 + 416];
+    int lines, series_lines, top;
+} Summary;
+void read_summary(Summary *summary, const y2_json *item);
+typedef struct {
     y2_program *p;
+    Summary *summary;
     Account account;
     const char *error, *library, *query;
     int page;
@@ -108,7 +115,7 @@ void flow_cover(y2_program *p, const char *id, int offset);
 bool draw_cover(y2_program *p, const char *id, int x, int y, int side);
 int art_version(void);
 void clipped(int x, int y, int width, const char *text, uint32_t color, y2_size size, y2_program *p);
-int book_rows(App *a, const char *title, const y2_item *rows, const char *const *ids, int count,
+int book_rows(App *a, const char *title, const y2_item *rows, const Book *const *entries, int count,
               int last, int at);
 bool details(App *a);
 int queue_version(void);

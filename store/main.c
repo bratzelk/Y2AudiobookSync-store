@@ -168,8 +168,11 @@ static void inspect_book(App *a) {
 static void book(App *a, const Book *selected) {
     a->book = *selected;
     a->downloaded = false;
+    a->summary = calloc(1, sizeof(Summary));
     if (run(a, inspect_book, "Loading book") && details(a) && !enqueue(selected->id, a->book.title))
         message(a, "Queue", "Already queued or queue full.");
+    free(a->summary);
+    a->summary = NULL;
     free(a->parts);
     a->parts = NULL;
 }
@@ -177,11 +180,11 @@ static void book(App *a, const Book *selected) {
 static bool browse_page(App *a, Books *list, const char *title, char *query, size_t capacity,
                         int *page) {
     y2_item rows[53] = {{*query ? "Clear search" : "Search", NULL}};
-    const char *ids[51];
+    const Book *entries[51];
     int count = 1;
     for (int i = 0; i < list->count; i++) {
         Book *b = &list->items[i];
-        ids[count] = b->id;
+        entries[count] = b;
         rows[count++] = (y2_item){b->title, b->author};
     }
     int last = count, next = -1;
@@ -195,7 +198,7 @@ static bool browse_page(App *a, Books *list, const char *title, char *query, siz
         message(a, "Books", "No books found.");
     int at = last > 1 ? 1 : 0;
     while (!a->end) {
-        at = answer(a, book_rows(a, title, rows, ids, count, last, at));
+        at = answer(a, book_rows(a, title, rows, entries, count, last, at));
         if (at < 0)
             break;
         if (at == 0) {
@@ -291,7 +294,7 @@ int main(void) {
     App a = {.p = y2_open()};
     if (!a.p)
         return 1;
-    y2_style = (y2_look){0x101927, 0xfaf7ef, 0xb0bfd4, 0xffbd73, 0x201709};
+    y2_style = (y2_look){0x0c1522, 0xfffbf2, 0xbacbdf, 0xffc47e, 0x201709};
     if (!queue_start(a.p)) {
         y2_close(a.p);
         return 1;

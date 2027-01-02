@@ -3,8 +3,8 @@
 #include <stdio.h>
 
 void panel(y2_program *p, int y, int height, bool focused) {
-    uint32_t color = focused ? y2_style.accent : 0x1b293c;
-    static const int inset[] = {6, 4, 3, 2, 1, 1};
+    uint32_t color = focused ? y2_style.accent : 0x1c2c42;
+    static const int inset[] = {9, 6, 4, 3, 2, 1};
     for (int i = 0; i < 6; i++) {
         int x = 10 + inset[i];
         y2_fill(p, x, y + i, 480 - 2 * x, 1, color);
@@ -18,10 +18,12 @@ void heading(y2_program *p, const char *title, const char *note) {
     static const int wave[] = {4, 9, 14, 7, 11, 5};
     for (int i = 0; i < 6; i++)
         y2_fill(p, 16 + i * 5, 27 - wave[i], 3, wave[i] * 2, y2_style.accent);
+    y2_fill(p, 16, 50, 448, 1, 0x334760);
+    y2_fill(p, 16, 50, 28, 1, y2_style.accent);
     int right = 464;
     if (note) {
         right -= y2_text_width(note, Y2_SMALL);
-        y2_text_sized(p, right, 15, note, y2_style.dim, Y2_SMALL);
+        y2_text_sized(p, right, 15, note, y2_style.accent, Y2_SMALL);
     }
     clipped(56, 8, right - 66, title, y2_style.text, Y2_NORMAL, p);
 }

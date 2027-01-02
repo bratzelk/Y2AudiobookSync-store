@@ -55,6 +55,17 @@ static void books(App *a) {
     y2_json_free(r);
 }
 
+static void optional_summary(App *a) {
+    char route[160];
+    snprintf(route, sizeof(route), "/api/v1/books/%.100s", a->book.id);
+    y2_json *item = api(a, route, NULL);
+    if (item && !strcmp(y2_json_text(item, "id"), a->book.id))
+        read_summary(a->summary, item);
+    y2_json_free(item);
+    // The manifest is sufficient for downloads even without detail access.
+    a->error = NULL;
+}
+
 static void parts(App *a) {
     const y2_json *list = NULL;
     const PartSource source = {"/api/v1/audiobooks/", "/manifest", "book.id", "assets",
@@ -77,6 +88,8 @@ static void parts(App *a) {
         memcpy(p->ext, format, strlen(format) + 1);
     }
     y2_json_free(r);
+    if (a->summary && !a->error && !atomic_load(&a->cancel))
+        optional_summary(a);
 }
 
 static bool part_url(const App *a, const Part *p, char *url, size_t n) {

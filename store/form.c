@@ -66,19 +66,23 @@ bool accept_form(Credentials *input, char *body, const char *pin) {
 
 static void show_pair(App *a, const Pair *pair) {
     y2_program *p = a->p;
-    y2_fill(p, 0, 0, y2_width(p), y2_height(p), y2_style.background);
-    y2_text(p, 18, 8, "Connect with phone", y2_style.text);
+    heading(p, "Scan with phone", "Back to cancel");
     int size = qrcodegen_getSize(pair->qr);
-    int cell = 180 / (size + 8);
-    y2_fill(p, 16, 55, (size + 8) * cell, (size + 8) * cell, 0xffffff);
+    int cell = 176 / (size + 8);
+    y2_fill(p, 16, 57, (size + 8) * cell, (size + 8) * cell, 0xffffff);
     for (int y = 0; y < size; y++)
         for (int x = 0; x < size; x++)
             if (qrcodegen_getModule(pair->qr, x, y))
-                y2_fill(p, 16 + (x + 4) * cell, 55 + (y + 4) * cell, cell, cell, 0);
-    y2_text_sized(p, 206, 55, "Pairing code", y2_style.dim, Y2_SMALL);
-    y2_text_sized(p, 206, 80, pair->pin, y2_style.accent, Y2_LARGE);
-    y2_text_sized(p, 206, 136, "Expires in 15 minutes", y2_style.dim, Y2_SMALL);
-    y2_text_sized(p, 206, 169, "Back to cancel", y2_style.dim, Y2_SMALL);
+                y2_fill(p, 16 + (x + 4) * cell, 57 + (y + 4) * cell, cell, cell, 0);
+    y2_text_sized(p, 210, 65, "Pairing code", y2_style.text, Y2_SMALL);
+    y2_fill(p, 208, 101, 256, 72, 0x1c2c42);
+    for (int i = 0; i < 6; i++) {
+        char digit[] = {pair->pin[i], 0};
+        int mid = 233 + 38 * i + (i >= 3 ? 16 : 0);
+        y2_text_sized(p, mid - y2_text_width(digit, Y2_LARGE) / 2, 137 - y2_line_height(Y2_LARGE) / 2,
+                      digit, y2_style.accent, Y2_LARGE);
+    }
+    y2_text_sized(p, 210, 185, "Expires in 15 minutes", y2_style.dim, Y2_SMALL);
     char url[48];
     snprintf(url, sizeof(url), "https://%s", pair->host);
     y2_text_sized(p, 16, 235, url, y2_style.text, Y2_SMALL);
